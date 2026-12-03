@@ -9666,6 +9666,13 @@ function startWeeklyBackupJob() {
   cron.schedule('27 * * * *', () => sendScheduleEmailsIfDue().catch(err =>
     console.error('[schedule-emails] check failed:', err)), { timezone: 'America/New_York' })
 
+  // 7:00 PM daily: approved schedules not yet sent to Paychex. The hourly
+  // check sends it later that evening if the server was asleep at 7
+  cron.schedule('0 19 * * *', () => sendPaychexReminderIfDue().catch(err =>
+    console.error('[paychex-reminder] send failed:', err)), { timezone: 'America/New_York' })
+  cron.schedule('33 19-23 * * *', () => sendPaychexReminderIfDue().catch(err =>
+    console.error('[paychex-reminder] check failed:', err)), { timezone: 'America/New_York' })
+
   // Daily: delete sent-to-Paychex records older than a month, even in weeks
   // when nothing is sent
   cron.schedule('42 3 * * *', () => purgeOldPaychexSends().catch(err =>
@@ -9939,6 +9946,175 @@ async function sendScheduleEmailsIfDue() {
   // Old claims aren't needed once their week is over
   await log.deleteMany({ kind: 'schedule-emails', weekStart: { $lt: addDaysYmd(thisMonday, -14) } })
 }
+
+// ------------------------
+// 7 PM "NOT SENT TO PAYCHEX" REMINDER
+// ------------------------
+//
+// Each evening at 7:00 PM (store time): an email to PAYCHEX_REMINDER_TO
+// (default tech@) for each approved schedule (this week and later) with no
+// Paychex send recorded since its latest approval. One email per schedule,
+// with the store and dates in the subject:
+//   "New"     - nothing from that week was ever sent to Paychex
+//   "Revised" - an earlier version was sent, then a change was approved
+// Render may be asleep at 7, so an hourly check sends it later that
+// evening instead; each schedule at most once a day. Set
+// PAYCHEX_REMINDER_TO empty to turn it off.
+
+const PAYCHEX_REMINDER_MINUTES = 19 * 60
+
+const paychexReminderRecipients = () =>
+  String(process.env.PAYCHEX_REMINDER_TO ?? 'tech@delaneyliquors.com')
+    .split(',').map(email => email.trim()).filter(Boolean)
+
+async function unsentApprovedWeeks() {
+  const currentMonday = mondayOf(storeToday())
+  const docs = await PostedSchedule.find({
+    weekStart: { $gte: currentMonday },
+    'approved.approvedAt': { $exists: true }
+  })
+    .select('store weekStart approved.approvedAt approved.approvedBy paychexSync.sentAt')
+    .sort({ weekStart: 1, store: 1 })
+    .lean()
+
+  const waiting = []
+  for (const doc of docs) {
+    const approvedAt = new Date(doc.approved.approvedAt)
+    const sentAt = doc.paychexSync && doc.paychexSync.sentAt ? new Date(doc.paychexSync.sentAt) : null
+    if (sentAt && sentAt >= approvedAt) continue
+
+    // Sent before (a run summary, or shifts logged by a run that stopped
+    // before saving one): this approval is a revision
+    const revised = Boolean(sentAt) ||
+      Boolean(await PaychexSentShift.exists({ store: doc.store, weekStart: doc.weekStart }))
+
+    waiting.push({
+      store: doc.store,
+      weekStart: doc.weekStart,
+      range: weekRangeText(doc.weekStart),
+      kind: revised ? 'Revised' : 'New',
+      approvedAt,
+      approvedBy: (doc.approved.approvedBy && doc.approved.approvedBy.name) || '',
+      lastSentAt: sentAt
+    })
+  }
+  return waiting
+}
+
+const reminderDateTime = date => date.toLocaleString('en-US', {
+  timeZone: STORE_TIME_ZONE, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
+})
+
+// One email for one schedule
+async function sendPaychexReminder(week, recipients, { subjectPrefix = '' } = {}) {
+  const link = `${getAppBaseUrl()}/posted-schedules`
+  const subject = `${subjectPrefix}${week.kind} schedule not sent to Paychex: ${week.store}, ${week.range}`
+
+  const lines = [
+    ['Store', week.store],
+    ['Dates', week.range],
+    ['Schedule', week.kind === 'Revised'
+      ? 'Revised: an earlier version was sent to Paychex, then a change was approved'
+      : 'New: nothing for this week has been sent to Paychex yet'],
+    ['Approved', reminderDateTime(week.approvedAt) + (week.approvedBy ? ` by ${week.approvedBy}` : '')],
+    ...(week.lastSentAt ? [['Last sent to Paychex', reminderDateTime(week.lastSentAt)]] : [])
+  ]
+
+  const text = [
+    ...lines.map(([label, value]) => `${label}: ${value}`),
+    '',
+    `Send it from Paychex with the Delaney → Paychex button. Posted Schedules: ${link}`,
+    '',
+    'Sent automatically from the Delaney App.'
+  ].join('\n')
+
+  const html = `
+    <div style="font-family:Arial,sans-serif;color:#1f2937;line-height:1.5;">
+      <table style="border-collapse:collapse;">
+        ${lines.map(([label, value]) => `
+          <tr>
+            <td style="padding:2px 12px 2px 0;color:#64748b;">${escapeHtml(label)}</td>
+            <td style="padding:2px 0;"><strong>${escapeHtml(value)}</strong></td>
+          </tr>`).join('')}
+      </table>
+      <p>Send it from Paychex with the Delaney &rarr; Paychex button.
+        <a href="${escapeHtml(link)}">Open Posted Schedules</a></p>
+      <p style="margin-top:24px;color:#64748b;font-size:13px;">Sent automatically from the Delaney App.</p>
+    </div>`
+
+  for (const to of recipients) {
+    await sendEmail({ to, subject, text, html })
+  }
+}
+
+async function sendPaychexReminderIfDue() {
+  const recipients = paychexReminderRecipients()
+  if (!recipients.length || mongoose.connection.readyState !== 1) return
+  if (storeMinutesNow() < PAYCHEX_REMINDER_MINUTES) return
+
+  const waiting = await unsentApprovedWeeks()
+  if (!waiting.length) return
+
+  const today = storeToday()
+  const log = mongoose.connection.db.collection('backuplogs')
+
+  for (const week of waiting) {
+    // Each schedule once a day: inserting the same _id again fails
+    const claimId = `paychex-reminder:${today}:${week.store}:${week.weekStart}`
+    try {
+      await log.insertOne({ _id: claimId, kind: 'paychex-reminder', day: today, claimedAt: new Date() })
+    } catch (err) {
+      if (err && err.code === 11000) continue
+      throw err
+    }
+
+    try {
+      await sendPaychexReminder(week, recipients)
+      console.log(`[paychex-reminder] ${week.kind} ${week.store} ${week.weekStart}: emailed ${recipients.join(', ')}.`)
+    } catch (err) {
+      // Release the claim so the next hourly check tries again
+      await log.deleteOne({ _id: claimId })
+      console.error(`[paychex-reminder] ${week.store} ${week.weekStart} email failed:`, err)
+    }
+  }
+
+  await log.deleteMany({ kind: 'paychex-reminder', day: { $lt: addDaysYmd(today, -14) } })
+}
+
+// Admins: what tonight's reminder would list. ?send=1 emails "[TEST]"
+// copies now (plus a sample of the other kind, New or Revised, if none is
+// waiting), without affecting tonight's
+app.get('/admin/paychex-reminder', ...adminPage, async (req, res) => {
+  try {
+    const waiting = await unsentApprovedWeeks()
+    const sent = []
+    if (req.query.send === '1' && waiting.length) {
+      const recipients = paychexReminderRecipients()
+      for (const week of waiting) {
+        await sendPaychexReminder(week, recipients, { subjectPrefix: '[TEST] ' })
+        sent.push(`${week.kind} ${week.store} ${week.weekStart}`)
+      }
+      const sample = waiting[waiting.length - 1]
+      for (const kind of ['New', 'Revised']) {
+        if (waiting.some(week => week.kind === kind)) continue
+        await sendPaychexReminder(
+          { ...sample, kind, lastSentAt: kind === 'New' ? null : (sample.lastSentAt || sample.approvedAt) },
+          recipients,
+          { subjectPrefix: `[TEST - sample ${kind}] ` }
+        )
+        sent.push(`sample ${kind}`)
+      }
+    }
+    return res.json({
+      recipients: paychexReminderRecipients(),
+      sent,
+      waiting
+    })
+  } catch (err) {
+    console.error('Paychex reminder check error:', err)
+    return res.status(500).json({ error: err.message || 'The check failed.' })
+  }
+})
 
 // Admins: send the email now (a test or a resend), without affecting the
 // Wednesday send. ?week=YYYY-MM-DD (a Monday; default next week)
@@ -11431,6 +11607,83 @@ app.get(
         success: false,
         error:
           'The schedule template could not be loaded.'
+      })
+    }
+  }
+)
+
+// Save over an existing template: new shifts and assignments, same name
+// and default setting
+app.put(
+  '/api/schedule-templates/:id',
+  ...managerApi,
+  requireStoreFromRequest(storeFromQueryOrBody),
+  async (req, res) => {
+    try {
+      const templateId = String(req.params.id || '').trim()
+      const store = String(req.query.store || req.body?.store || '').trim()
+      const templateData = req.body?.templateData
+
+      if (!mongoose.Types.ObjectId.isValid(templateId)) {
+        return res.status(400).json({ success: false, error: 'Invalid template ID' })
+      }
+      if (!store) {
+        return res.status(400).json({ success: false, error: 'store is required' })
+      }
+      if (!templateData || typeof templateData !== 'object' || Array.isArray(templateData)) {
+        return res.status(400).json({ success: false, error: 'templateData must be an object' })
+      }
+
+      const assignments = cleanTemplateObject(templateData.assignments)
+      const managerCoverage = cleanCoverageData(templateData.managerCoverage)
+      const associateCoverage = cleanCoverageData(templateData.associateCoverage)
+      const cashierCoverage = cleanCoverageData(templateData.cashierCoverage)
+
+      if (
+        !Object.keys(managerCoverage).length &&
+        !Object.keys(associateCoverage).length &&
+        !Object.keys(cashierCoverage).length
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: 'The template does not contain any manager, associate, or cashier coverage rows.'
+        })
+      }
+
+      const template = await ScheduleTemplate.findOneAndUpdate(
+        { _id: templateId, store },
+        {
+          $set: {
+            templateData: {
+              assignments,
+              managerCoverage,
+              associateCoverage,
+              cashierCoverage,
+              temporaryShifts: {},
+              temporaryShiftNotes: {}
+            }
+          }
+        },
+        { new: true }
+      ).lean()
+
+      if (!template) {
+        return res.status(404).json({
+          success: false,
+          error: 'The selected template was not found. It may have been deleted; reload the page.'
+        })
+      }
+
+      return res.json({
+        success: true,
+        message: 'Schedule template saved successfully.',
+        template
+      })
+    } catch (err) {
+      console.error('Schedule template update error:', err)
+      return res.status(500).json({
+        success: false,
+        error: 'The schedule template could not be saved.'
       })
     }
   }

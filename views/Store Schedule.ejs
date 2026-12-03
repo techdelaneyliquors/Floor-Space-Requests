@@ -1838,8 +1838,9 @@ td.budget-total .budget-limit {
     type="button"
     class="secondary"
     id="loadTemplateBtn"
+    title="Replace the selected template with the schedule on the page now. It keeps the same name."
   >
-    Load Template
+    Save Over Template
   </button>
 
   <button
@@ -10489,9 +10490,64 @@ async function saveCurrentAsTemplate() {
     );
   }
 
+  await applySavedTemplate(result.template, templateData);
+}
+
+// Overwrites the selected template with the schedule on the page,
+// keeping its name and default setting
+async function saveOverSelectedTemplate() {
+  const selector = document.getElementById('templateSelector');
+  const templateId = selector?.value || '';
+  const existing = state.templates.find(template => template._id === templateId);
+
+  if (!templateId || !existing) {
+    alert('Select the template to save over first. To make a new one, use Save As Template.');
+    return;
+  }
+
+  const confirmed = window.confirm(
+    `Save over "${existing.templateName}"?\n\n` +
+    'Its shifts and assignments are replaced with the schedule on the page now. ' +
+    'The name stays the same.'
+  );
+  if (!confirmed) return;
+
+  const templateData = captureCurrentTemplate();
+
+  const response = await fetch(
+    `/api/schedule-templates/${encodeURIComponent(templateId)}?store=${encodeURIComponent(state.store)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ store: state.store, templateData })
+    }
+  );
+
+  const responseText = await response.text();
+  let result = {};
+  try {
+    result = responseText ? JSON.parse(responseText) : {};
+  } catch (parseError) {
+    throw new Error(
+      `The template could not be saved (HTTP ${response.status}). You may have been signed out; ` +
+      'sign in again in another tab, then try again.'
+    );
+  }
+
+  if (!response.ok || !result.template) {
+    throw new Error(result.error || `The template could not be saved. HTTP ${response.status}`);
+  }
+
+  await applySavedTemplate(result.template, templateData);
+}
+
+// After a template is saved: the page now matches it
+async function applySavedTemplate(savedTemplate, templateData) {
+  const result = { template: savedTemplate };
+
   state.currentTemplateName =
-    result.template.templateName ||
-    templateName;
+    result.template.templateName || '';
 
   clearRowChanges();
   buildingNewTemplate = false;
@@ -10886,7 +10942,7 @@ function renderTemplateName() {
       ? `Template: ${state.currentTemplateName}`
       : '';
 }
-async function loadSelectedTemplate() {
+async function loadSelectedTemplate({ announce = true } = {}) {
   const selector = document.getElementById(
     'templateSelector'
   );
@@ -11077,9 +11133,11 @@ buildingNewTemplate = false;
 
 renderAllTables();
 
-  alert(
-    `"${template.templateName || 'Template'}" was loaded.`
-  );
+  if (announce) {
+    alert(
+      `"${template.templateName || 'Template'}" was loaded.`
+    );
+  }
 }
 
 function beginNewTemplate() {
@@ -11233,19 +11291,57 @@ document
   .getElementById('loadTemplateBtn')
   .addEventListener(
     'click',
-    async () => {
+    async event => {
+      const button = event.currentTarget;
+      button.disabled = true;
       try {
-        await loadSelectedTemplate();
+        await saveOverSelectedTemplate();
       } catch (err) {
         console.error(
-          'Template load error:',
+          'Template save error:',
           err
         );
 
         alert(err.message);
+      } finally {
+        button.disabled = false;
       }
     }
   );
+
+// Choosing a template loads it right away. If the page has changes that
+// aren't saved, it asks first; saying no puts the old choice back.
+(() => {
+  const selector = document.getElementById('templateSelector');
+  let previousValue = selector.value;
+  selector.addEventListener('focus', () => { previousValue = selector.value; });
+  selector.addEventListener('change', async () => {
+    if (!selector.value) { previousValue = ''; return; }
+
+    const option = selector.options[selector.selectedIndex];
+    const name = (option?.textContent || 'this template').trim();
+    const unsaved = typeof savedProgressJson === 'string' && currentProgressJson() !== savedProgressJson;
+    if (unsaved && !window.confirm(
+      `Load "${name}"?\n\nThis replaces the shifts and assignments on the page now, ` +
+      'including changes you have not saved.'
+    )) {
+      selector.value = previousValue;
+      return;
+    }
+
+    selector.disabled = true;
+    try {
+      await loadSelectedTemplate({ announce: false });
+      previousValue = selector.value;
+    } catch (err) {
+      console.error('Template load error:', err);
+      selector.value = previousValue;
+      alert(err.message);
+    } finally {
+      selector.disabled = false;
+    }
+  });
+})();
 
 document
   .getElementById('saveTemplateBtn')
