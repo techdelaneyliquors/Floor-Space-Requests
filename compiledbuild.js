@@ -10081,21 +10081,25 @@ async function sendPaychexReminderIfDue() {
   await log.deleteMany({ kind: 'paychex-reminder', day: { $lt: addDaysYmd(today, -14) } })
 }
 
-// Admins: what tonight's reminder would list. ?send=1 emails "[TEST]"
-// copies now (plus a sample of the other kind, New or Revised, if none is
-// waiting), without affecting tonight's
+// Admins: what tonight's reminder would list.
+//   ?send=1  resends the real emails now (the nightly Paychex script acts
+//            on them), without affecting tonight's
+//   ?test=1  "[TEST]" copies plus a sample of the other kind (New or
+//            Revised). The nightly script acts on these too, so only use it
+//            when that's fine.
 app.get('/admin/paychex-reminder', ...adminPage, async (req, res) => {
   try {
     const waiting = await unsentApprovedWeeks()
     const sent = []
-    if (req.query.send === '1' && waiting.length) {
+    const test = req.query.test === '1'
+    if ((req.query.send === '1' || test) && waiting.length) {
       const recipients = paychexReminderRecipients()
       for (const week of waiting) {
-        await sendPaychexReminder(week, recipients, { subjectPrefix: '[TEST] ' })
+        await sendPaychexReminder(week, recipients, { subjectPrefix: test ? '[TEST] ' : '' })
         sent.push(`${week.kind} ${week.store} ${week.weekStart}`)
       }
       const sample = waiting[waiting.length - 1]
-      for (const kind of ['New', 'Revised']) {
+      for (const kind of test ? ['New', 'Revised'] : []) {
         if (waiting.some(week => week.kind === kind)) continue
         await sendPaychexReminder(
           { ...sample, kind, lastSentAt: kind === 'New' ? null : (sample.lastSentAt || sample.approvedAt) },
