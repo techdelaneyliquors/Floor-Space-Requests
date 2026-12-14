@@ -95,6 +95,7 @@ const ScheduleTemplate = require('./models/ScheduleTemplate')
 const ScheduleDraft = require('./models/ScheduleDraft')
 const StoreHours = require('./models/StoreHours')
 const DailyResponsibility = require('./models/DailyResponsibility')
+const { TaskBoard, TaskBoardDay } = require('./models/TaskBoard')
 const ScheduleReply = require('./models/ScheduleReply')
 const AttendanceOvertimeReview = require(
   './models/AttendanceOvertimeReview'
@@ -388,6 +389,8 @@ mongoose.connect(process.env.MONGO_URI)
     sendPreviousWeekPdfsIfDue().catch(err => console.error('[previous-week-pdf] check failed:', err))
     // ...and the Wednesday schedule emails
     sendScheduleEmailsIfDue().catch(err => console.error('[schedule-emails] check failed:', err))
+    // ...and the 7 PM "not sent to Paychex" email
+    sendPaychexReminderIfDue().catch(err => console.error('[paychex-reminder] check failed:', err))
   })
 
 // One-time, idempotent: floor-space requests used to identify their owner
@@ -3503,7 +3506,9 @@ function storeMapLocals(store) {
     showClassEvent: page.showClassEvent === true,
     mapPath: page.mapPath,
     finalPath: page.finalPath,
-    schedulePath: page.schedulePath
+    schedulePath: page.schedulePath,
+    // Stores with the built-in daily task board
+    taskBoardPath: DAILY_RESPONSIBILITY_STORES.includes(store) ? taskBoardPath(store) : ''
   }
 }
 
@@ -4500,6 +4505,7 @@ app.get('/posted-schedules', ...approvedPage, requireRole('manager'), async (req
     stores,
     store,
     schedulePath: STORE_PAGES[store].schedulePath,
+    taskBoardPath: DAILY_RESPONSIBILITY_STORES.includes(store) ? taskBoardPath(store) : '',
     dayKeys: SCHEDULE_DAY_KEYS,
     weeks: weeks.map(week => ({
       weekStart: week.weekStart,
@@ -5433,23 +5439,21 @@ app.get('/my-schedule.ics', ...approvedPage, requireRole('employee', 'manager'),
 const DAILY_RESPONSIBILITY_STORES = ['Branford']
 const MAX_RESPONSIBILITY_ITEMS = 5000
 
-// Registered further down, after adminOrExcelUpload is defined
-async function uploadDailyResponsibilities(req, res) {
-    try {
-      const store = req.storeName
-      const body = req.body || {}
+// Replaces a store's tasks for one week with body.days. Used by the upload
+// below and by the task board page. Returns { status, body } to send.
+async function saveWeekResponsibilities(store, body, by) {
       const weekStart = String(body.weekStart || '')
 
       if (!DAILY_RESPONSIBILITY_STORES.includes(store)) {
-        return res.status(400).json({ success: false, error: `Daily responsibilities aren't set up for ${store} yet.` })
+        return { status: 400, body: { success: false, error: `Daily responsibilities aren't set up for ${store} yet.` } }
       }
       if (!isMonday(weekStart)) {
-        return res.status(400).json({ success: false, error: 'weekStart must be the Monday the week starts on (YYYY-MM-DD).' })
+        return { status: 400, body: { success: false, error: 'weekStart must be the Monday the week starts on (YYYY-MM-DD).' } }
       }
 
       const days = body.days && typeof body.days === 'object' && !Array.isArray(body.days) ? body.days : null
       if (!days) {
-        return res.status(400).json({ success: false, error: 'Send the tasks in "days": { "YYYY-MM-DD": [ … ] }.' })
+        return { status: 400, body: { success: false, error: 'Send the tasks in "days": { "YYYY-MM-DD": [ … ] }.' } }
       }
 
       const weekDates = SCHEDULE_DAY_KEYS.map((_, index) => addDaysYmd(weekStart, index))
@@ -5498,7 +5502,7 @@ async function uploadDailyResponsibilities(req, res) {
       }
 
       if (itemCount > MAX_RESPONSIBILITY_ITEMS) {
-        return res.status(400).json({ success: false, error: `Send at most ${MAX_RESPONSIBILITY_ITEMS} tasks per week.` })
+        return { status: 400, body: { success: false, error: `Send at most ${MAX_RESPONSIBILITY_ITEMS} tasks per week.` } }
       }
 
       // The upload is the whole week: replace what was there
@@ -5512,19 +5516,32 @@ async function uploadDailyResponsibilities(req, res) {
         .filter(record => !rosterNumbers.has(record.employeeNumber))
         .map(record => `${record.employeeNumber}${record.employeeName ? ` (${record.employeeName})` : ''}`))]
 
-      console.log('Daily responsibilities uploaded:', {
-        store, weekStart, people: byPerson.size, tasks: itemCount,
-        by: req.excelClient ? req.excelClient.clientId : req.user.email
+      console.log('Daily responsibilities saved:', {
+        store, weekStart, people: byPerson.size, tasks: itemCount, by
       })
 
-      return res.json({
-        success: true,
-        store,
-        weekStart,
-        saved: { days: new Set([...byPerson.values()].map(record => record.date)).size, people: byPerson.size, tasks: itemCount },
-        errors,
-        notOnRoster: unmatched
-      })
+      return {
+        status: 200,
+        body: {
+          success: true,
+          store,
+          weekStart,
+          saved: { days: new Set([...byPerson.values()].map(record => record.date)).size, people: byPerson.size, tasks: itemCount },
+          errors,
+          notOnRoster: unmatched
+        }
+      }
+}
+
+// Registered further down, after adminOrExcelUpload is defined
+async function uploadDailyResponsibilities(req, res) {
+    try {
+      const result = await saveWeekResponsibilities(
+        req.storeName,
+        req.body || {},
+        req.excelClient ? req.excelClient.clientId : req.user.email
+      )
+      return res.status(result.status).json(result.body)
     } catch (err) {
       console.error('Daily responsibilities upload error:', err)
       return res.status(500).json({ success: false, error: 'The daily responsibilities could not be saved.' })
@@ -5560,6 +5577,289 @@ async function myResponsibilities(user, store, weekStart) {
       .sort((a, b) => sectionRank(a.section) - sectionRank(b.section) || a.index - b.index)
   ]))
 }
+
+// ------------------------
+// DAILY TASK BOARD (managers and admins; views/task-board.ejs)
+// ------------------------
+//
+// Built into the app for the stores in DAILY_RESPONSIBILITY_STORES. It reads
+// the week's approved schedule, the roster and the store hours directly,
+// saves its settings and day checklists here (models/TaskBoard.js), and
+// whenever a week with an approved schedule is opened or changed it sends
+// each person's tasks to their schedule page (the same records the upload
+// above writes).
+
+const taskBoardPath = store => `${STORE_PAGES[store].mapPath}/tasks`
+const TASK_BOARD_KEY = /^[A-Za-z0-9_-]{1,64}$/
+const TASK_BOARD_SETTINGS_MAX = 200 * 1024
+const TASK_BOARD_DOW = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+
+const minutesToHHMM = minutes =>
+  `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
+
+// The week's shifts by date from the approved snapshot:
+// { 'YYYY-MM-DD': [{ name, employeeNumber, start: 'HH:MM', end: 'HH:MM' }] }
+function taskBoardShifts(snapshot, weekStart) {
+  const shifts = {}
+  SCHEDULE_DAY_KEYS.forEach((day, index) => { shifts[addDaysYmd(weekStart, index)] = [] })
+
+  for (const person of scheduleEmails.scheduledPeople(snapshot)) {
+    SCHEDULE_DAY_KEYS.forEach((day, index) => {
+      for (const shift of person.days[day] || []) {
+        const [startText, endText] = String(shift).split(' to ')
+        const start = clockTextToMinutes(startText)
+        let end = clockTextToMinutes(endText)
+        if (start == null || end == null) continue
+        if (end <= start) end += 24 * 60
+        shifts[addDaysYmd(weekStart, index)].push({
+          name: person.name,
+          employeeNumber: person.employeeNumber,
+          start: minutesToHHMM(start),
+          end: minutesToHHMM(end)
+        })
+      }
+    })
+  }
+  return shifts
+}
+
+// { mon: { open, close, closed }, ... } from the Store Hours page; days
+// not set there come back blank and the page uses its own defaults
+async function taskBoardHours(store) {
+  const view = storeHoursView(await StoreHours.findOne({ store }).lean())
+  return Object.fromEntries(SCHEDULE_DAY_KEYS.map((day, index) => [TASK_BOARD_DOW[index], view[day]]))
+}
+
+// A settings patch -> { set: { 'settings.a.b': value } } or { error }.
+// Objects are merged key by key; arrays and plain values replace.
+function taskBoardSettingsSet(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return { error: 'Send the change as an object.' }
+  if (JSON.stringify(patch).length > TASK_BOARD_SETTINGS_MAX) return { error: 'That change is too large.' }
+
+  const set = {}
+  const walk = (value, path, depth) => {
+    for (const [key, inner] of Object.entries(value)) {
+      if (!TASK_BOARD_KEY.test(key)) throw new Error(`"${key}" isn't an allowed name.`)
+      const next = `${path}.${key}`
+      if (inner && typeof inner === 'object' && !Array.isArray(inner) && Object.keys(inner).length && depth < 4) {
+        walk(inner, next, depth + 1)
+      } else {
+        set[next] = inner === undefined ? null : inner
+      }
+    }
+  }
+  try {
+    walk(patch, 'settings', 0)
+  } catch (err) {
+    return { error: err.message }
+  }
+  if (!Object.keys(set).length) return { error: 'Nothing to change.' }
+  return { set }
+}
+
+// One row's change on a day's checklist -> { fields } or { error }. Sign-off
+// is always recorded as the person logged in.
+function taskBoardRowFields(rowId, patch, user) {
+  if (!TASK_BOARD_KEY.test(rowId)) return { error: 'Unknown task.' }
+  if (!patch || typeof patch !== 'object') return { error: 'Send the change as an object.' }
+
+  const fields = {}
+  const at = name => `rows.${rowId}.${name}`
+
+  if ('people' in patch) {
+    if (patch.people !== null && !Array.isArray(patch.people)) return { error: 'people must be a list of names.' }
+    fields[at('people')] = patch.people === null
+      ? null
+      : [...new Set(patch.people.map(name => cleanText(name, 100)).filter(Boolean))].slice(0, 30)
+  }
+  if ('done' in patch) {
+    fields[at('done')] = patch.done === true
+    const doneAt = String(patch.doneAt || '')
+    fields[at('doneAt')] = patch.done === true && /^\d{2}:\d{2}$/.test(doneAt) ? doneAt : null
+  }
+  if ('score' in patch) {
+    const score = patch.score
+    if (score !== null && ![0, 1, 2, 3].includes(score)) return { error: 'Score must be 0 to 3.' }
+    fields[at('score')] = score
+  }
+  if ('signed' in patch) {
+    fields[at('signedBy')] = patch.signed === true ? cleanText(user.name || user.email, 100) : null
+    fields[at('signedAt')] = patch.signed === true ? new Date().toISOString() : null
+  }
+  if (!Object.keys(fields).length) return { error: 'Nothing to change.' }
+  return { fields }
+}
+
+const taskBoardStoreCheck = (req, res, next) => {
+  if (!DAILY_RESPONSIBILITY_STORES.includes(req.storeName)) {
+    return res.status(400).json({ success: false, error: `The daily task board isn't set up for ${req.storeName}.` })
+  }
+  next()
+}
+const taskBoardApi = [...managerApi, requireStoreFromRequest(storeFromQueryOrBody), taskBoardStoreCheck]
+
+for (const store of DAILY_RESPONSIBILITY_STORES) {
+  app.get(taskBoardPath(store), ...managerPage(store), (req, res) => {
+    res.render('task-board.ejs', {
+      user: req.user,
+      store,
+      mapPath: STORE_PAGES[store].mapPath,
+      schedulePath: STORE_PAGES[store].schedulePath,
+      today: storeToday()
+    })
+  })
+}
+
+// Everything the board shows for one week
+app.get('/api/task-board', ...taskBoardApi, async (req, res) => {
+  try {
+    const store = req.storeName
+    const requested = String(req.query.week || '')
+    const weekStart = isMonday(requested) ? requested : mondayOf(storeToday())
+    const weekEnd = addDaysYmd(weekStart, 6)
+    const currentMonday = mondayOf(storeToday())
+
+    const [board, days, doc, roster, hours, approvedWeeks] = await Promise.all([
+      TaskBoard.findOne({ store }).lean(),
+      TaskBoardDay.find({ store, date: { $gte: weekStart, $lte: weekEnd } }).lean(),
+      PostedSchedule.findOne({ store, weekStart, 'approved.approvedAt': { $exists: true } })
+        .select('approved.snapshot.groups approved.approvedAt')
+        .lean(),
+      getStoreRoster(store),
+      taskBoardHours(store),
+      PostedSchedule.find({ store, 'approved.approvedAt': { $exists: true } })
+        .select('weekStart approved.approvedAt')
+        .sort({ weekStart: -1 })
+        .limit(26)
+        .lean()
+    ])
+
+    const published = (board && board.published) || {}
+    const shifts = doc ? taskBoardShifts(doc.approved.snapshot, weekStart) : null
+
+    // The roster, plus anyone on this week's schedule who isn't on it
+    const employees = roster.map(person => ({ name: person.name, employeeNumber: person.employeeNumber, role: person.role }))
+    const known = new Set(employees.map(person => person.name))
+    if (doc) {
+      for (const person of scheduleEmails.scheduledPeople(doc.approved.snapshot)) {
+        if (known.has(person.name)) continue
+        known.add(person.name)
+        employees.push({
+          name: person.name,
+          employeeNumber: person.employeeNumber,
+          role: /manager/i.test(person.groups.join(' ')) ? 'Manager' : /cashier/i.test(person.groups.join(' ')) ? 'Cashier' : 'Associate'
+        })
+      }
+    }
+
+    // Approved weeks (this week on) whose tasks haven't been sent since
+    // their latest approval
+    const needsTasks = approvedWeeks
+      .filter(week => week.weekStart >= currentMonday)
+      .filter(week => {
+        const sent = published[week.weekStart]
+        return !sent || !sent.at || new Date(sent.at) < new Date(week.approved.approvedAt)
+      })
+      .map(week => ({ weekStart: week.weekStart, range: weekRangeText(week.weekStart) }))
+      .sort((a, b) => a.weekStart.localeCompare(b.weekStart))
+
+    return res.json({
+      success: true,
+      store,
+      weekStart,
+      settings: (board && board.settings) || {},
+      days: Object.fromEntries(days.map(day => [day.date, { date: day.date, rows: day.rows || {} }])),
+      shifts,
+      approvedAt: doc ? doc.approved.approvedAt : null,
+      employees: employees.sort((a, b) => a.name.localeCompare(b.name)),
+      hours,
+      scheduleWeeks: approvedWeeks.map(week => week.weekStart),
+      published: published[weekStart] || null,
+      needsTasks
+    })
+  } catch (err) {
+    console.error('Task board load error:', err)
+    return res.status(500).json({ success: false, error: 'The task board could not be loaded.' })
+  }
+})
+
+// Body: { store, patch: { assign: { lights: { mon: ['Name'] } }, ... } }
+app.patch('/api/task-board/settings', ...taskBoardApi, async (req, res) => {
+  try {
+    const cleaned = taskBoardSettingsSet(req.body && req.body.patch)
+    if (cleaned.error) return res.status(400).json({ success: false, error: cleaned.error })
+
+    await TaskBoard.updateOne(
+      { store: req.storeName },
+      { $set: cleaned.set, $setOnInsert: { store: req.storeName } },
+      { upsert: true, strict: false }
+    )
+    return res.json({ success: true })
+  } catch (err) {
+    console.error('Task board settings save error:', err)
+    return res.status(500).json({ success: false, error: 'That change could not be saved.' })
+  }
+})
+
+// Body: { store, date, rows: { rowId: { people, done, doneAt, score, signed } } }
+app.patch('/api/task-board/day', ...taskBoardApi, async (req, res) => {
+  try {
+    const date = String((req.body && req.body.date) || '')
+    const rows = req.body && req.body.rows
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !parseYmd(date)) {
+      return res.status(400).json({ success: false, error: 'A valid date is required.' })
+    }
+    if (!rows || typeof rows !== 'object' || Array.isArray(rows) || Object.keys(rows).length > 200) {
+      return res.status(400).json({ success: false, error: 'Send the changes in "rows".' })
+    }
+
+    const set = {}
+    for (const [rowId, patch] of Object.entries(rows)) {
+      const cleaned = taskBoardRowFields(rowId, patch, req.user)
+      if (cleaned.error) return res.status(400).json({ success: false, error: cleaned.error })
+      Object.assign(set, cleaned.fields)
+    }
+
+    const saved = await TaskBoardDay.findOneAndUpdate(
+      { store: req.storeName, date },
+      { $set: set, $setOnInsert: { store: req.storeName, date, weekStart: mondayOf(date) } },
+      { upsert: true, returnDocument: 'after', strict: false }
+    ).lean()
+
+    return res.json({ success: true, rows: saved.rows || {} })
+  } catch (err) {
+    console.error('Task board day save error:', err)
+    return res.status(500).json({ success: false, error: 'That change could not be saved.' })
+  }
+})
+
+// Sends the week's tasks to employees' schedule pages. Only for a week
+// with an approved schedule. Body: { store, weekStart, days } as the upload
+app.put('/api/task-board/publish', ...taskBoardApi, async (req, res) => {
+  try {
+    const store = req.storeName
+    const weekStart = String((req.body && req.body.weekStart) || '')
+    const approved = isMonday(weekStart) && await PostedSchedule.exists({ store, weekStart, 'approved.approvedAt': { $exists: true } })
+    if (!approved) {
+      return res.status(400).json({ success: false, error: "That week's schedule isn't approved yet." })
+    }
+
+    const result = await saveWeekResponsibilities(store, req.body || {}, req.user.email)
+    if (result.status === 200) {
+      const sent = { at: new Date().toISOString(), by: cleanText(req.user.name || req.user.email, 100) }
+      await TaskBoard.updateOne(
+        { store },
+        { $set: { [`published.${weekStart}`]: sent }, $setOnInsert: { store } },
+        { upsert: true, strict: false }
+      )
+      result.body.published = sent
+    }
+    return res.status(result.status).json(result.body)
+  } catch (err) {
+    console.error('Task board publish error:', err)
+    return res.status(500).json({ success: false, error: "The week's tasks could not be sent to employees." })
+  }
+})
 
 // Employees: approved schedules only, with a week picker
 for (const store of STORE_LIST) {
@@ -9670,7 +9970,9 @@ function startWeeklyBackupJob() {
   // check sends it later that evening if the server was asleep at 7
   cron.schedule('0 19 * * *', () => sendPaychexReminderIfDue().catch(err =>
     console.error('[paychex-reminder] send failed:', err)), { timezone: 'America/New_York' })
-  cron.schedule('33 19-23 * * *', () => sendPaychexReminderIfDue().catch(err =>
+  // Hourly: later that evening if asleep at 7, or the next time the server
+  // is awake if it slept through the whole evening
+  cron.schedule('33 * * * *', () => sendPaychexReminderIfDue().catch(err =>
     console.error('[paychex-reminder] check failed:', err)), { timezone: 'America/New_York' })
 
   // Daily: delete sent-to-Paychex records older than a month, even in weeks
@@ -9957,9 +10259,11 @@ async function sendScheduleEmailsIfDue() {
 // with the store and dates in the subject:
 //   "New"     - nothing from that week was ever sent to Paychex
 //   "Revised" - an earlier version was sent, then a change was approved
-// Render may be asleep at 7, so an hourly check sends it later that
-// evening instead; each schedule at most once a day. Set
-// PAYCHEX_REMINDER_TO empty to turn it off.
+// Render may be asleep at 7, so the server also checks hourly and when it
+// starts: later that evening, or, if it slept through the whole evening,
+// the next time it's awake (only for schedules that were already waiting
+// at 7 PM). Each schedule at most once a day. Set PAYCHEX_REMINDER_TO
+// empty to turn it off.
 
 const PAYCHEX_REMINDER_MINUTES = 19 * 60
 
@@ -10050,12 +10354,25 @@ async function sendPaychexReminder(week, recipients, { subjectPrefix = '' } = {}
 async function sendPaychexReminderIfDue() {
   const recipients = paychexReminderRecipients()
   if (!recipients.length || mongoose.connection.readyState !== 1) return
-  if (storeMinutesNow() < PAYCHEX_REMINDER_MINUTES) return
-
-  const waiting = await unsentApprovedWeeks()
-  if (!waiting.length) return
 
   const today = storeToday()
+
+  // From 7 PM: everything waiting. Earlier in the day: only schedules that
+  // were already waiting at 7 PM yesterday, i.e. last evening's email was
+  // missed because the server was asleep all evening
+  const afterSeven = storeMinutesNow() >= PAYCHEX_REMINDER_MINUTES
+  const lastSeven = `${afterSeven ? today : addDaysYmd(today, -1)} 19:00`
+  const storeStamp = date => {
+    const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+      timeZone: STORE_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    }).formatToParts(date).map(part => [part.type, part.value]))
+    return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`
+  }
+
+  const waiting = (await unsentApprovedWeeks())
+    .filter(week => afterSeven || storeStamp(week.approvedAt) < lastSeven)
+  if (!waiting.length) return
   const log = mongoose.connection.db.collection('backuplogs')
 
   for (const week of waiting) {

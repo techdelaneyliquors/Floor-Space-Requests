@@ -2651,10 +2651,56 @@ function shiftTimeOptions(selected) {
   );
 }
 
-function saveTemporaryShift(
+// The start/end time picked in a cell's dropdowns when it differs from the
+// shift's current time (i.e. someone changed it but hasn't clicked Apply
+// time yet). Returns null when nothing is waiting to be applied.
+function pendingShiftTimeChange(
   type,
   shiftId,
   day
+) {
+  const key = scheduleCellKey(type, shiftId, day);
+
+  const startInput = document.querySelector(
+    `[data-shift-start="${CSS.escape(key)}"]`
+  );
+
+  const endInput = document.querySelector(
+    `[data-shift-end="${CSS.escape(key)}"]`
+  );
+
+  if (
+    !startInput ||
+    !endInput ||
+    !startInput.value ||
+    !endInput.value
+  ) {
+    return null;
+  }
+
+  const presetShift =
+    coverageFor(type)?.[shiftId]?.[day] || '';
+  const current = shiftToInputValues(
+    getEffectiveShift(type, shiftId, day, presetShift)
+  );
+
+  if (
+    startInput.value === current.start &&
+    endInput.value === current.end
+  ) {
+    return null;
+  }
+
+  return `${inputTimeToDisplay(startInput.value)} to ${inputTimeToDisplay(endInput.value)}`;
+}
+
+// Same as clicking "Apply time". Returns true when the time was saved.
+// With render: false the tables aren't redrawn (the caller does it).
+function saveTemporaryShift(
+  type,
+  shiftId,
+  day,
+  { render = true } = {}
 ) {
   const key = scheduleCellKey(
     type,
@@ -2671,14 +2717,14 @@ function saveTemporaryShift(
   );
 
   if (!startInput || !endInput) {
-    return;
+    return false;
   }
 
   if (!startInput.value || !endInput.value) {
     alert(
       'Enter both a start time and an end time.'
     );
-    return;
+    return false;
   }
 
   const startText = inputTimeToDisplay(
@@ -2715,8 +2761,8 @@ function saveTemporaryShift(
     );
 
     if (enteredReason === null) {
-      renderAllTables();
-      return;
+      if (render) renderAllTables();
+      return false;
     }
 
     reason = enteredReason.trim();
@@ -2729,7 +2775,8 @@ function saveTemporaryShift(
   temporaryShifts[key] = newShift;
   temporaryShiftNotes[key] = reason;
 
-  renderAllTables();
+  if (render) renderAllTables();
+  return true;
 }
 
 function getApprovedOvertimeHours(
@@ -4726,14 +4773,18 @@ document.addEventListener('click', event => {
 
   const key = el.dataset.assignment;
   const name = el.value;
+  const type = el.dataset.type;
+  const shiftId = el.dataset.shiftId;
+  const day = el.dataset.day;
+
+  // A time picked in this cell but not applied yet would be lost when the
+  // tables redraw, so it gets applied the same way as clicking "Apply time"
+  const pendingShift = pendingShiftTimeChange(type, shiftId, day);
 
   // Warn right away if this person is off or unavailable for the shift
   if (name) {
-    const type = el.dataset.type;
-    const shiftId = el.dataset.shiftId;
-    const day = el.dataset.day;
     const row = coverageFor(type)?.[shiftId] || {};
-    const shift = getEffectiveShift(type, shiftId, day, row[day] || '');
+    const shift = pendingShift || getEffectiveShift(type, shiftId, day, row[day] || '');
     const conflicts = timeOffConflicts(name, day, DAY_KEYS.indexOf(day), shift);
 
     if (conflicts.length) {
@@ -4750,7 +4801,22 @@ document.addEventListener('click', event => {
     }
   }
 
+  // Cancelling the reason prompt cancels the whole change; the picked
+  // times stay in the dropdowns so they can still be applied
+  if (
+    pendingShift &&
+    !saveTemporaryShift(type, shiftId, day, { render: false })
+  ) {
+    el.value = state.assignments[key] || '';
+    return;
+  }
+
   state.assignments[key] = name;
+
+  if (pendingShift) {
+    renderAllTables();
+    return;
+  }
 
   renderCoverage(
     'managerTable',

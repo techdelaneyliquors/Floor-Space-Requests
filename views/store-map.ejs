@@ -22,6 +22,9 @@
       <% if (isAdmin) { %>
         <a href="<%= finalPath %>" class="btn btn-purple" id="finalLink">Final View</a>
         <a href="<%= schedulePath %>" class="btn btn-purple">Schedule</a>
+        <% if (typeof taskBoardPath !== 'undefined' && taskBoardPath) { %>
+          <a href="<%= taskBoardPath %>" class="btn btn-purple">Daily Tasks</a>
+        <% } %>
       <% } %>
       <% if (showClassEvent && user.role === 'admin') { %>
         <a href="/class" class="btn btn-purple">Create Class Event</a>
