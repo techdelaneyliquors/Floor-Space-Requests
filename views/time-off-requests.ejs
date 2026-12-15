@@ -88,18 +88,79 @@
     td.changed { color: #b45309; font-weight: 600; }
 
     .empty { color: #6b7280; font-size: 14px; }
+
+    .pill { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; vertical-align: middle; }
+    .pill-ready { background: #dcfce7; color: #166534; }
+    .pill-wait { background: #fef3c7; color: #92400e; }
+    details.recent summary { cursor: pointer; font-weight: 600; font-size: 14px; }
   </style>
 </head>
 <body>
 <div class="container">
 
   <div class="top-bar">
-    <h1>Time Off Requests</h1>
+    <h1>Time Off &amp; Shift Swap Requests</h1>
     <a href="/" class="btn btn-back">⬅ Home</a>
   </div>
 
   <% if (message) { %><div class="flash flash-ok"><%= message %></div><% } %>
   <% if (error) { %><div class="flash flash-error"><%= error %></div><% } %>
+
+  <h2>Shift swaps (<%= openSwaps.length %>)</h2>
+  <% if (!openSwaps.length) { %>
+    <p class="empty">Nothing waiting.</p>
+  <% } %>
+  <% openSwaps.forEach(swap => { %>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <div class="name">
+            <%= swap.type === 'trade' ? 'Trade' : 'Give-away' %>: <%= swap.from.name %> &amp; <%= swap.to.name %>
+            <span class="pill <%= swap.status === 'awaiting-manager' ? 'pill-ready' : 'pill-wait' %>">
+              <%= swap.status === 'awaiting-manager' ? `${swap.to.name} accepted` : `Waiting for ${swap.to.name} to accept` %>
+            </span>
+          </div>
+          <div class="meta"><%= swap.store %> · week of <%= swap.range %> · requested
+            <%= new Date(swap.requestedAt).toLocaleString('en-US', { timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short' }) %></div>
+          <div class="when"><%= swap.description %></div>
+          <% if (swap.note) { %><div class="note">Note from <%= swap.from.name %>: <%= swap.note %></div><% } %>
+        </div>
+        <div class="decision">
+          <% if (swap.canDecide) { %>
+            <form action="/shift-swaps/<%= swap.id %>/approve" method="POST">
+              <button type="submit" class="btn btn-approve"
+                <% if (swap.status !== 'awaiting-manager') { %>data-confirm="<%= swap.to.name %> hasn't accepted in the app yet. Approve only if they agreed another way. Approve now?"<% } %>>
+                Approve<%= swap.status === 'awaiting-manager' ? '' : ' anyway' %>
+              </button>
+            </form>
+            <form action="/shift-swaps/<%= swap.id %>/deny" method="POST">
+              <input type="text" name="note" maxlength="500" placeholder="Reason for denying (required)" required>
+              <button type="submit" class="btn btn-deny">Deny</button>
+            </form>
+          <% } else { %>
+            <span class="meta">You're part of this swap, so another manager or an admin has to decide it.</span>
+          <% } %>
+        </div>
+      </div>
+    </div>
+  <% }) %>
+  <% if (recentSwaps.length) { %>
+    <details class="card recent">
+      <summary>Recently decided swaps (<%= recentSwaps.length %>)</summary>
+      <table>
+        <thead><tr><th>Swap</th><th>Week</th><th>Decision</th></tr></thead>
+        <tbody>
+          <% recentSwaps.forEach(swap => { %>
+            <tr>
+              <td><%= swap.description %></td>
+              <td><%= swap.store %>, <%= swap.range %></td>
+              <td><%= swap.status === 'approved' ? 'Approved' : 'Denied' %><%= swap.decisionBy ? ` by ${swap.decisionBy}` : '' %><%= swap.decisionNote && swap.status === 'denied' ? `: ${swap.decisionNote}` : '' %></td>
+            </tr>
+          <% }) %>
+        </tbody>
+      </table>
+    </details>
+  <% } %>
 
   <h2>Time off waiting for approval (<%= pendingTimeOff.length %>)</h2>
   <% if (!pendingTimeOff.length) { %>
@@ -186,5 +247,12 @@
   <% } %>
 
 </div>
+<script>
+  document.querySelectorAll('[data-confirm]').forEach(button => {
+    button.addEventListener('click', event => {
+      if (!confirm(button.dataset.confirm)) event.preventDefault();
+    });
+  });
+</script>
 </body>
 </html>

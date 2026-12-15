@@ -605,6 +605,7 @@ function dueOn(t, d) {
 function rowsFor(dateStr) {
   const d = parseDate(dateStr), dow = DOW[d.getDay()];
   if (!hoursOn(dow)) return []; // closed
+  if (nobodyOn(dateStr)) return []; // approved schedule has no one working
   const rows = [];
   for (const t of allTasks()) {
     if (!dueOn(t, d)) continue;
@@ -630,6 +631,11 @@ function peopleFor(row, dateStr) {
 // Who is on the approved schedule that day. null means the week has no approved schedule, so anyone can be assigned.
 function shiftsOn(dateStr) {
   return Array.isArray(SHIFTS[dateStr]) ? SHIFTS[dateStr] : null;
+}
+// The week's schedule is approved and nobody is on it that day, so the day has no tasks.
+function nobodyOn(dateStr) {
+  const list = shiftsOn(dateStr);
+  return !!list && !list.length;
 }
 function eligibleFor(row, dateStr) {
   const base = eligibleBySchedule(row, dateStr);
@@ -727,6 +733,9 @@ function onShiftPanel(dateStr) {
 function closedPanel(d) {
   return h('div', { class: 'panel' }, h('p', {}, 'The store is closed on ' + DOW_LONG[DOW[d.getDay()]] + 's (Store Hours page), so there are no tasks.'));
 }
+function nobodyPanel(d) {
+  return h('div', { class: 'panel' }, h('p', {}, 'Nobody is on the approved schedule on ' + fmtLong(d) + ', so there are no tasks that day.'));
+}
 function hoursText(dow) {
   const hr = hoursOn(dow);
   return hr ? 'Open ' + fmtT(toMin(hr[0])) + ' – ' + fmtT(toMin(hr[1])) : 'Closed';
@@ -766,6 +775,7 @@ function viewStaff(dateStr) {
       h('div', { class: 'printbar' }, h('button', { type: 'button', class: 'btn', id: 'printBtn', onclick: () => printStaff() }, 'Print'),
         h('a', { class: 'btn ghost viewlink', href: '#day-' + dateStr }, 'Back to the full checklist'), h('span', { class: 'muted', id: 'printNote', 'aria-live': 'polite' })))));
   if (!hoursOn(dow)) { frag.append(closedPanel(d)); return frag; }
+  if (nobodyOn(dateStr)) { frag.append(nobodyPanel(d)); return frag; }
   // Someone in several groups of the same meeting gets one line per meeting.
   const mergeMeetings = (list) => {
     const out = [];
@@ -828,6 +838,7 @@ function viewDay(dateStr) {
 
   if (!loaded) { frag.append(h('div', { class: 'panel' }, h('p', { class: 'muted' }, 'Loading…'))); return frag; }
   if (!hoursOn(dow)) { frag.append(closedPanel(d)); return frag; }
+  if (nobodyOn(dateStr)) { frag.append(nobodyPanel(d)); return frag; }
   if (!S.employees.length) frag.append(h('div', { class: 'panel' }, h('p', {}, 'Nobody is on the ' + STORE + ' schedule roster yet. Add people on the Schedule page.')));
   frag.append(onShiftPanel(dateStr));
 
@@ -944,7 +955,7 @@ function viewAssign() {
       const first = h('td', { class: 'task' }, h('div', { class: 'tname' }, t.name));
       if (t.meeting || t.holes) {
         first.append(h('div', { class: 'tnote' }, t.meeting ? 'Everyone working at meeting time attends, in groups no larger than 4. Set times under Team, meetings & leads.' : 'Three walks spread across the shift of the manager in charge.'));
-        tb.append(h('tr', {}, first, DOW_ORDER.map((k, i) => h('td', { class: 'off' }, hoursOn(k) ? (meetLeadFor(dates[i]) || '—') : 'Closed'))));
+        tb.append(h('tr', {}, first, DOW_ORDER.map((k, i) => h('td', { class: 'off' }, !hoursOn(k) ? 'Closed' : nobodyOn(dates[i]) ? 'Nobody scheduled' : (meetLeadFor(dates[i]) || '—')))));
         continue;
       }
       if (t.freq === 'weekly' || t.days) {
@@ -967,6 +978,7 @@ function viewAssign() {
       if (t.custom && canWrite) first.append(h('button', { type: 'button', class: 'linkbtn', onclick: () => setSettings({ extra: { [t.id]: null } }) }, 'Remove this task'));
       const cells = DOW_ORDER.map((k, i) => {
         if (!hoursOn(k)) return h('td', { class: 'off' }, 'Closed');
+        if (nobodyOn(dates[i])) return h('td', { class: 'off' }, 'Nobody scheduled');
         let on = true;
         if (t.freq === 'weekly' || t.days) on = (weeklyDays(t) || []).includes(k);
         if (t.freq === 'monthly') on = monthlySpec(t).dow === k;
@@ -1165,7 +1177,7 @@ function renderSide() {
     const a = h('a', { class: 'day' + (ds === todayStr() ? ' today' : ''), href: (route.view === 'staff' ? '#staff-' : '#day-') + ds, 'aria-current': (route.view === 'day' || route.view === 'staff') && route.date === ds ? 'page' : null },
       h('span', { class: 'dname' }, DOW_LONG[DOW[d.getDay()]]), h('span', { class: 'ddate' }, fmtDay(d)),
       h('span', { class: 'bar', 'aria-hidden': 'true' }, h('i', { style: 'width:' + pct + '%' })),
-      h('span', { class: 'dmeta' }, hoursOn(DOW[d.getDay()]) ? st.done + ' of ' + st.total + ' done' + (st.avg != null ? ' · avg ' + st.avg.toFixed(1) : '') : 'Closed'));
+      h('span', { class: 'dmeta' }, !hoursOn(DOW[d.getDay()]) ? 'Closed' : nobodyOn(ds) ? 'Nobody scheduled' : st.done + ' of ' + st.total + ' done' + (st.avg != null ? ' · avg ' + st.avg.toFixed(1) : '')));
     list.append(a);
   }
   for (const v of ['assign', 'team', 'guide']) {

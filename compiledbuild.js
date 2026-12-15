@@ -97,6 +97,7 @@ const StoreHours = require('./models/StoreHours')
 const DailyResponsibility = require('./models/DailyResponsibility')
 const { TaskBoard, TaskBoardDay } = require('./models/TaskBoard')
 const ScheduleReply = require('./models/ScheduleReply')
+const ShiftSwap = require('./models/ShiftSwap')
 const AttendanceOvertimeReview = require(
   './models/AttendanceOvertimeReview'
 );
@@ -3874,7 +3875,15 @@ app.post(
         })
       }
 
-      const snapshot = cleanScheduleSnapshot(req.body.snapshot)
+      let snapshot = cleanScheduleSnapshot(req.body.snapshot)
+
+      // Shift swaps approved for this week stay in the new version
+      let swapsKept = 0
+      if (snapshot) {
+        const reapplied = await reapplyApprovedSwaps(store, weekStart, snapshot)
+        snapshot = reapplied.snapshot
+        swapsKept = reapplied.kept
+      }
 
       if (!snapshot) {
         return res.status(400).json({
@@ -3956,7 +3965,8 @@ app.post(
         success: true,
         status: autoApprove ? 'approved' : 'pending',
         weekStart,
-        emailWarning
+        emailWarning,
+        swapsKept
       })
     } catch (err) {
       console.error('Post schedule error:', err)
@@ -5223,6 +5233,672 @@ app.post('/schedule-reply/:token', async (req, res) => {
 })
 
 // ------------------------
+// SHIFT SWAPS
+// ------------------------
+//
+// From their schedule page, someone with a shift on an approved schedule
+// can trade it for a coworker's shift, or give it to a coworker who isn't
+// working then. The coworker accepts on their own schedule page, then a
+// manager or admin of the store approves it on Time Off Requests, which
+// changes the approved schedule (so the Paychex reminder treats the week as
+// revised, and the task board asks for that week's tasks again).
+//
+// Who can swap with whom: associates and cashiers with each other; managers
+// only with managers; a manager can also take (be given) an associate's or
+// cashier's shift. A swap approved for a week is kept if the week's
+// schedule is submitted again from the Schedule page (it's applied to the
+// new version whenever the same shift is still there).
+//
+// Emails go through the tech@ relay (sendUserEmail), one per person: to both
+// employees and the store's managers when a swap is requested, and when
+// it's approved, denied or declined.
+
+const SWAP_OPEN = ['awaiting-coworker', 'awaiting-manager']
+const SWAP_MAX_OPEN_PER_PERSON = 10
+const ROSTER_ROLE_TYPES = { Manager: 'manager', Associate: 'associate', Cashier: 'cashier' }
+
+// '9:00 AM to 5:00 PM' -> { s, e } in minutes (e passes 1440 after midnight)
+function shiftSpan(text) {
+  const [startText, endText] = String(text || '').split(' to ')
+  const s = clockTextToMinutes(startText)
+  let e = clockTextToMinutes(endText)
+  if (s == null || e == null) return null
+  if (e <= s) e += 1440
+  return { s, e }
+}
+
+const spansOverlap = (a, b) => Boolean(a && b && a.s < b.e && b.s < a.e)
+
+// Can a shift from a `fromType` row go to someone of `toType`?
+// Managers' shifts only go to managers; anyone else's can go to anyone.
+const swapRoleAllowed = (fromType, toType) =>
+  fromType === 'manager' ? toType === 'manager' : Boolean(SCHEDULE_GROUPS[toType])
+
+const swapDate = (weekStart, day) => addDaysYmd(weekStart, SCHEDULE_DAY_KEYS.indexOf(day))
+
+const swapDayLabel = (weekStart, day) =>
+  formatYmd(swapDate(weekStart, day), { weekday: 'short', month: 'short', day: 'numeric' })
+
+// Every row of one person in a snapshot: [{ group, employee }]
+function swapRowsOf(snapshot, key) {
+  const rows = []
+  for (const group of (snapshot && snapshot.groups) || []) {
+    for (const employee of group.employees || []) {
+      if (scheduleEmails.personKeyOf(employee) === key) rows.push({ group, employee })
+    }
+  }
+  return rows
+}
+
+// The row holding this person's shift: { group, employee, index } or null
+function swapFindShift(snapshot, key, day, shift) {
+  for (const row of swapRowsOf(snapshot, key)) {
+    const index = ((row.employee.days && row.employee.days[day]) || []).indexOf(shift)
+    if (index !== -1) return { ...row, index }
+  }
+  return null
+}
+
+// All of a person's shifts on one day, leaving out one of them
+function swapDayShifts(snapshot, key, day, skip) {
+  const list = swapRowsOf(snapshot, key).flatMap(row => (row.employee.days && row.employee.days[day]) || [])
+  if (skip) {
+    const at = list.indexOf(skip)
+    if (at !== -1) list.splice(at, 1)
+  }
+  return list
+}
+
+// Why this swap can't be made on this snapshot, or '' if it can.
+// futureOnly: the shifts must not have started yet (new requests, approval)
+function swapProblem(snapshot, swap, { futureOnly = true } = {}) {
+  const { from, to } = swap
+  const today = storeToday()
+
+  if (!swapFindShift(snapshot, from.key, from.day, from.shift)) {
+    return `${from.name} no longer has the ${swapDayLabel(swap.weekStart, from.day)} shift (${from.shift}) on the approved schedule.`
+  }
+  if (futureOnly && swapDate(swap.weekStart, from.day) < today) {
+    return `The ${swapDayLabel(swap.weekStart, from.day)} shift has already passed.`
+  }
+
+  if (swap.type === 'trade') {
+    if (!swapFindShift(snapshot, to.key, to.day, to.shift)) {
+      return `${to.name} no longer has the ${swapDayLabel(swap.weekStart, to.day)} shift (${to.shift}) on the approved schedule.`
+    }
+    if (futureOnly && swapDate(swap.weekStart, to.day) < today) {
+      return `The ${swapDayLabel(swap.weekStart, to.day)} shift has already passed.`
+    }
+  }
+
+  // Nobody ends up working two shifts at once
+  const fromSpan = shiftSpan(from.shift)
+  const toGivesSameDay = swap.type === 'trade' && to.day === from.day ? to.shift : null
+  if (swapDayShifts(snapshot, to.key, from.day, toGivesSameDay).some(shift => spansOverlap(shiftSpan(shift), fromSpan))) {
+    return `${to.name} is already working during the ${swapDayLabel(swap.weekStart, from.day)} shift (${from.shift}).`
+  }
+  if (swap.type === 'trade') {
+    const toSpan = shiftSpan(to.shift)
+    const fromGivesSameDay = to.day === from.day ? from.shift : null
+    if (swapDayShifts(snapshot, from.key, to.day, fromGivesSameDay).some(shift => spansOverlap(shiftSpan(shift), toSpan))) {
+      return `${from.name} is already working during the ${swapDayLabel(swap.weekStart, to.day)} shift (${to.shift}).`
+    }
+  }
+  return ''
+}
+
+const swapRound = value => Math.round(value * 100) / 100
+
+function swapRecalcOvertime(employee) {
+  if (!employee.salaried) employee.paidOvertimeHours = Math.max(0, swapRound((employee.totalHours || 0) - 40))
+}
+
+// Takes one shift off a row; returns the hours it counted for
+function swapTakeShift(found, day) {
+  const employee = found.employee
+  const shifts = employee.days[day]
+  const spans = shifts.map(shiftSpan)
+  const minutes = span => (span ? span.e - span.s : 0)
+  const allMinutes = spans.reduce((sum, span) => sum + minutes(span), 0)
+  const dayHours = Number((employee.hours && employee.hours[day]) || 0)
+  // The day's hours may have a break taken off: move this shift's share
+  const hours = allMinutes ? swapRound(dayHours * minutes(spans[found.index]) / allMinutes) : 0
+
+  shifts.splice(found.index, 1)
+  if (Array.isArray(employee.changed && employee.changed[day])) employee.changed[day].splice(found.index, 1)
+  if (employee.hours) employee.hours[day] = swapRound(Math.max(0, dayHours - hours))
+  employee.totalHours = swapRound(Math.max(0, (employee.totalHours || 0) - hours))
+  swapRecalcOvertime(employee)
+  return hours
+}
+
+// Puts a shift on a person's row (their row in the group for their role,
+// else any row of theirs, else a new row in that group)
+function swapGiveShift(snapshot, side, roleType, day, shift, hours) {
+  const rows = swapRowsOf(snapshot, side.key)
+  let row = rows.find(item => item.group.type === roleType) || rows[0]
+
+  if (!row) {
+    let group = snapshot.groups.find(item => item.type === roleType)
+    if (!group) {
+      group = { type: roleType, label: SCHEDULE_GROUPS[roleType], employees: [] }
+      const order = Object.keys(SCHEDULE_GROUPS)
+      snapshot.groups.push(group)
+      snapshot.groups.sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type))
+    }
+    const employee = {
+      name: side.name,
+      employeeNumber: side.employeeNumber || '',
+      days: Object.fromEntries(SCHEDULE_DAY_KEYS.map(key => [key, []])),
+      changed: Object.fromEntries(SCHEDULE_DAY_KEYS.map(key => [key, []])),
+      hours: Object.fromEntries(SCHEDULE_DAY_KEYS.map(key => [key, 0])),
+      totalHours: 0,
+      ptoHours: 0,
+      salaried: false,
+      paidOvertimeHours: 0,
+      approvedOvertimeHours: 0,
+      withinApproval: true,
+      unapprovedOvertimeHours: 0
+    }
+    group.employees.push(employee)
+    row = { group, employee }
+  }
+
+  const employee = row.employee
+  employee.days[day] = employee.days[day] || []
+  employee.changed = employee.changed || {}
+  employee.changed[day] = employee.changed[day] || []
+  employee.hours = employee.hours || {}
+
+  employee.days[day].push(shift)
+  employee.changed[day].push(true)
+  // Keep the day's shifts in time order
+  const order = employee.days[day]
+    .map((text, index) => ({ text, flag: employee.changed[day][index] === true, start: (shiftSpan(text) || { s: 0 }).s }))
+    .sort((a, b) => a.start - b.start)
+  employee.days[day] = order.map(item => item.text)
+  employee.changed[day] = order.map(item => item.flag)
+
+  employee.hours[day] = swapRound(Number(employee.hours[day] || 0) + hours)
+  employee.totalHours = swapRound((employee.totalHours || 0) + hours)
+  swapRecalcOvertime(employee)
+}
+
+// Drops rows left with no shifts and no paid time off, and empty groups
+function swapTidy(snapshot) {
+  for (const group of snapshot.groups) {
+    group.employees = group.employees.filter(employee =>
+      SCHEDULE_DAY_KEYS.some(day => ((employee.days && employee.days[day]) || []).length) ||
+      Number(employee.ptoHours) > 0)
+  }
+  snapshot.groups = snapshot.groups.filter(group => group.employees.length)
+}
+
+function describeSwap(swap) {
+  const { from, to } = swap
+  const fromShift = `${swapDayLabel(swap.weekStart, from.day)} ${from.shift}`
+  if (swap.type === 'giveaway') {
+    return `${from.name} gives their ${fromShift} shift to ${to.name}.`
+  }
+  const toShift = `${swapDayLabel(swap.weekStart, to.day)} ${to.shift}`
+  return `${from.name} and ${to.name} trade shifts: ${to.name} works ${from.name}'s ${fromShift} shift, ` +
+    `and ${from.name} works ${to.name}'s ${toShift} shift.`
+}
+
+// Applies a swap to a copy of the snapshot. Returns { snapshot } or { error }.
+function applySwapToSnapshot(snapshot, swap, options) {
+  const copy = JSON.parse(JSON.stringify(snapshot))
+  const error = swapProblem(copy, swap, options)
+  if (error) return { error }
+
+  const { from, to } = swap
+  const fromFound = swapFindShift(copy, from.key, from.day, from.shift)
+  const fromType = fromFound.group.type
+  let toFound = null
+  let toType = to.roleType
+  if (swap.type === 'trade') {
+    toFound = swapFindShift(copy, to.key, to.day, to.shift)
+    toType = toFound.group.type
+  }
+
+  const fromHours = swapTakeShift(fromFound, from.day)
+  const toHours = toFound ? swapTakeShift(toFound, to.day) : 0
+
+  // The shift goes to the coworker's row for their own role (a manager
+  // picking up an associate's shift keeps it on their manager row)
+  swapGiveShift(copy, to, swap.type === 'trade' ? toType : to.roleType, from.day, from.shift, fromHours)
+  if (toFound) swapGiveShift(copy, from, fromType, to.day, to.shift, toHours)
+  swapTidy(copy)
+
+  copy.adjustments = Array.isArray(copy.adjustments) ? copy.adjustments : []
+  copy.adjustments.push({
+    day: swapDayLabel(swap.weekStart, from.day),
+    shift: from.shift,
+    details: `Shift swap: ${describeSwap(swap)}`.slice(0, 300),
+    reason: (swap.note || 'Shift swap approved').slice(0, 1000)
+  })
+  return { snapshot: copy }
+}
+
+// A swap approved earlier is kept when the week is submitted again: applied
+// to the new version wherever the same shifts are still there
+async function reapplyApprovedSwaps(store, weekStart, snapshot) {
+  const swaps = await ShiftSwap.find({ store, weekStart, status: 'approved' })
+    .sort({ 'decision.at': 1 })
+    .lean()
+  let current = snapshot
+  let kept = 0
+  for (const swap of swaps) {
+    const result = applySwapToSnapshot(current, swap, { futureOnly: false })
+    if (result.snapshot) {
+      current = result.snapshot
+      kept++
+    }
+  }
+  return { snapshot: current, kept }
+}
+
+// Who someone is on the roster (role) and in the approved schedule
+async function swapPeople(store, snapshot) {
+  const roster = await getStoreRoster(store)
+  const people = new Map()
+  for (const entry of roster) {
+    const key = scheduleEmails.personKeyOf(entry)
+    people.set(key, { key, name: entry.name, employeeNumber: entry.employeeNumber, roleType: ROSTER_ROLE_TYPES[entry.role] || 'associate' })
+  }
+  for (const group of (snapshot && snapshot.groups) || []) {
+    for (const employee of group.employees || []) {
+      const key = scheduleEmails.personKeyOf(employee)
+      if (!people.has(key)) {
+        people.set(key, { key, name: employee.name, employeeNumber: String(employee.employeeNumber || '').trim(), roleType: group.type })
+      }
+    }
+  }
+  return people
+}
+
+const swapSide = (person, roleType, day = '', shift = '') => ({
+  key: person.key,
+  name: person.name,
+  employeeNumber: person.employeeNumber || '',
+  roleType,
+  day,
+  shift
+})
+
+// The store's managers, and the two employees' accounts, for the emails
+async function swapRecipients(swap) {
+  const users = await User.find({ accessStatus: 'approved', email: { $exists: true, $ne: '' } })
+    .select('name email role stores rosterLinks emailVerified accessStatus')
+    .lean()
+  const list = []
+  const add = (user, as) => {
+    if (user && user.email && !list.some(item => item.user.email.toLowerCase() === user.email.toLowerCase())) {
+      list.push({ user, as })
+    }
+  }
+  add(scheduleEmails.accountFor(swap.store, swap.from, users), 'employee')
+  add(scheduleEmails.accountFor(swap.store, swap.to, users), 'employee')
+  users
+    .filter(user => user.role === 'manager' && canAccessStore(user, swap.store))
+    .forEach(user => add(user, 'manager'))
+  return list
+}
+
+const SWAP_EMAIL_HEADLINES = {
+  requested: swap => swap.type === 'trade' ? 'Shift trade requested' : 'Shift give-away requested',
+  approved: () => 'Shift swap approved',
+  denied: () => 'Shift swap denied',
+  declined: () => 'Shift swap declined'
+}
+
+async function notifySwap(swap, event) {
+  try {
+    const recipients = await swapRecipients(swap)
+    const baseUrl = getAppBaseUrl()
+    const headline = SWAP_EMAIL_HEADLINES[event](swap)
+    const subject = `${headline}: ${swap.store}, week of ${weekRangeText(swap.weekStart)}`
+
+    const status = {
+      requested: swap.status === 'awaiting-manager'
+        ? 'Waiting for a manager to approve it.'
+        : `Waiting for ${swap.to.name} to accept it, then for a manager to approve it.`,
+      approved: `Approved by ${(swap.decision && swap.decision.by && swap.decision.by.name) || 'a manager'}. The schedule has been updated.`,
+      denied: `Denied by ${(swap.decision && swap.decision.by && swap.decision.by.name) || 'a manager'}` +
+        (swap.decision && swap.decision.note ? `: ${swap.decision.note}` : '.') + ' The schedule has not changed.',
+      declined: `${swap.to.name} declined it. The schedule has not changed.`
+    }[event]
+
+    for (const { user, as } of recipients) {
+      const link = as === 'manager'
+        ? `${baseUrl}/time-off-requests`
+        : `${baseUrl}${STORE_PAGES[swap.store].employeePath}?week=${swap.weekStart}`
+      const action = as === 'manager'
+        ? (event === 'requested' ? 'Approve or deny it on Time Off Requests' : 'Time Off Requests')
+        : (event === 'requested' && swap.status === 'awaiting-coworker' && isViewersRow(user, swap.store, swap.to)
+            ? 'Accept or decline it on your schedule page'
+            : 'Your schedule page')
+      const lines = [
+        `Hi ${user.name},`,
+        '',
+        `${headline} at ${swap.store} for the week of ${weekRangeText(swap.weekStart)}:`,
+        describeSwap(swap),
+        ...(swap.note ? [`Note from ${swap.from.name}: ${swap.note}`] : []),
+        '',
+        status,
+        '',
+        `${action}: ${link}`,
+        '',
+        'Sent automatically from the Delaney App.'
+      ]
+      const text = lines.join('\n')
+      const html = `<div style="font-family:Arial,sans-serif;color:#1f2937;line-height:1.5;">` +
+        lines.slice(0, -2).map(line => line ? `<p style="margin:0 0 6px;">${escapeHtml(line)}</p>` : '').join('') +
+        `<p><a href="${escapeHtml(link)}">${escapeHtml(action)}</a></p>` +
+        `<p style="margin-top:24px;color:#64748b;font-size:13px;">Sent automatically from the Delaney App.</p></div>`
+
+      try {
+        await sendUserEmail({ to: user.email, name: user.name, type: 'shift-swap', subject, text, html, link })
+      } catch (err) {
+        console.error(`[shift-swap] ${event} email to ${user.email} failed:`, err)
+      }
+    }
+  } catch (err) {
+    console.error(`[shift-swap] ${event} emails failed:`, err)
+  }
+}
+
+const swapView = (swap, user) => ({
+  id: String(swap._id),
+  type: swap.type,
+  status: swap.status,
+  store: swap.store,
+  weekStart: swap.weekStart,
+  range: weekRangeText(swap.weekStart),
+  description: describeSwap(swap),
+  from: { name: swap.from.name, day: swapDayLabel(swap.weekStart, swap.from.day), shift: swap.from.shift },
+  to: { name: swap.to.name, day: swap.to.day ? swapDayLabel(swap.weekStart, swap.to.day) : '', shift: swap.to.shift },
+  note: swap.note || '',
+  requestedAt: swap.createdAt,
+  coworkerAccepted: Boolean(swap.coworkerAnswer && swap.coworkerAnswer.at && swap.status !== 'declined'),
+  decisionBy: swap.decision && swap.decision.by && swap.decision.by.name,
+  decisionNote: (swap.decision && swap.decision.note) || '',
+  decidedAt: swap.decision && swap.decision.at,
+  mine: Boolean(user && isViewersRow(user, swap.store, swap.from)),
+  forMe: Boolean(user && isViewersRow(user, swap.store, swap.to))
+})
+
+// What the schedule page needs to offer swaps for one approved week
+async function swapOptionsFor(user, store, doc) {
+  if (!doc || !canStillReply(doc.weekStart)) return null
+  const snapshot = doc.approved.snapshot
+  const me = viewersScheduledPerson(user, store, doc)
+  const today = storeToday()
+  const people = await swapPeople(store, snapshot)
+
+  const shiftsOf = key => {
+    const list = []
+    for (const { group, employee } of swapRowsOf(snapshot, key)) {
+      SCHEDULE_DAY_KEYS.forEach(day => {
+        if (swapDate(doc.weekStart, day) < today) return
+        for (const shift of (employee.days && employee.days[day]) || []) {
+          list.push({ day, label: swapDayLabel(doc.weekStart, day), shift, roleType: group.type })
+        }
+      })
+    }
+    return list.sort((a, b) => SCHEDULE_DAY_KEYS.indexOf(a.day) - SCHEDULE_DAY_KEYS.indexOf(b.day) ||
+      (shiftSpan(a.shift) || { s: 0 }).s - (shiftSpan(b.shift) || { s: 0 }).s)
+  }
+
+  const myShifts = me ? shiftsOf(me.key) : []
+  const coworkers = me
+    ? [...people.values()]
+        .filter(person => person.key !== me.key)
+        .map(person => ({ key: person.key, name: person.name, roleType: person.roleType, shifts: shiftsOf(person.key) }))
+        .sort((a, b) => a.name.localeCompare(b.name))
+    : []
+
+  return { myShifts, coworkers }
+}
+
+async function loadSwapContext(store, weekStart) {
+  const doc = await PostedSchedule.findOne({ store, weekStart, 'approved.approvedAt': { $exists: true } })
+    .select('store weekStart approved.snapshot approved.approvedAt pending.snapshot pending.submittedAt')
+    .lean()
+  return doc
+}
+
+// Request a swap (from the schedule page)
+app.post('/api/shift-swaps', ...approvedApi, requireRoleApi('employee', 'manager'), async (req, res) => {
+  try {
+    const body = req.body || {}
+    const store = getCanonicalStoreName(body.store)
+    const weekStart = String(body.weekStart || '')
+    if (!store || !canAccessStore(req.user, store) || !isMonday(weekStart)) {
+      return res.status(400).json({ success: false, error: 'Schedule not found.' })
+    }
+    if (!canStillReply(weekStart)) {
+      return res.status(400).json({ success: false, error: 'This week is over.' })
+    }
+
+    const type = body.type === 'trade' ? 'trade' : body.type === 'giveaway' ? 'giveaway' : ''
+    const day = String(body.day || '')
+    const shift = cleanText(body.shift, 60)
+    const coworkerKey = cleanText(body.coworkerKey, 140)
+    if (!type || !SCHEDULE_DAY_KEYS.includes(day) || !shift || !coworkerKey) {
+      return res.status(400).json({ success: false, error: 'Choose your shift, a coworker, and whether it is a trade or a give-away.' })
+    }
+
+    const doc = await loadSwapContext(store, weekStart)
+    const me = viewersScheduledPerson(req.user, store, doc)
+    if (!me) return res.status(403).json({ success: false, error: "You don't have any shifts on this schedule." })
+
+    const snapshot = doc.approved.snapshot
+    const mine = swapFindShift(snapshot, me.key, day, shift)
+    if (!mine) return res.status(400).json({ success: false, error: "That shift isn't yours on the approved schedule." })
+
+    const people = await swapPeople(store, snapshot)
+    const coworker = people.get(coworkerKey)
+    if (!coworker || coworker.key === me.key) {
+      return res.status(400).json({ success: false, error: 'Choose a coworker from the list.' })
+    }
+
+    const fromType = mine.group.type
+    let toSide
+    if (type === 'trade') {
+      const toDay = String(body.coworkerDay || '')
+      const toShift = cleanText(body.coworkerShift, 60)
+      const theirs = SCHEDULE_DAY_KEYS.includes(toDay) ? swapFindShift(snapshot, coworker.key, toDay, toShift) : null
+      if (!theirs) return res.status(400).json({ success: false, error: `Choose one of ${coworker.name}'s shifts to trade for.` })
+      // Managers trade only with managers, in both directions
+      if (!swapRoleAllowed(fromType, theirs.group.type) || !swapRoleAllowed(theirs.group.type, fromType)) {
+        return res.status(400).json({ success: false, error: 'Managers can only trade shifts with other managers.' })
+      }
+      toSide = swapSide(coworker, theirs.group.type, toDay, toShift)
+    } else {
+      if (!swapRoleAllowed(fromType, coworker.roleType)) {
+        return res.status(400).json({ success: false, error: 'A manager shift can only go to another manager.' })
+      }
+      toSide = swapSide(coworker, coworker.roleType)
+    }
+
+    const swap = {
+      store,
+      weekStart,
+      type,
+      from: swapSide({ key: me.key, name: me.name, employeeNumber: me.employeeNumber }, fromType, day, shift),
+      to: toSide,
+      note: cleanText(body.note, 500)
+    }
+
+    const problem = swapProblem(snapshot, swap)
+    if (problem) return res.status(400).json({ success: false, error: problem })
+
+    const open = await ShiftSwap.find({ store, weekStart, status: { $in: SWAP_OPEN } }).lean()
+    if (open.some(item => item.from.key === me.key && item.from.day === day && item.from.shift === shift)) {
+      return res.status(400).json({ success: false, error: 'You already have an open request for that shift. Cancel it first to ask someone else.' })
+    }
+    if (open.filter(item => item.from.key === me.key).length >= SWAP_MAX_OPEN_PER_PERSON) {
+      return res.status(400).json({ success: false, error: 'You have too many open swap requests this week.' })
+    }
+
+    const created = await ShiftSwap.create({
+      ...swap,
+      status: 'awaiting-coworker',
+      requestedBy: personRef(req.user)
+    })
+    console.log('Shift swap requested:', { store, weekStart, id: String(created._id), by: req.user.email })
+    notifySwap(created.toObject(), 'requested')
+    return res.json({ success: true, swap: swapView(created.toObject(), req.user) })
+  } catch (err) {
+    console.error('Shift swap request error:', err)
+    return res.status(500).json({ success: false, error: 'The swap request could not be saved.' })
+  }
+})
+
+// The coworker accepts or declines; the requester can cancel
+async function answerSwap(req, res, action) {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(404).json({ success: false, error: 'Request not found.' })
+    }
+    const swap = await ShiftSwap.findById(req.params.id).lean()
+    if (!swap || !canAccessStore(req.user, swap.store)) {
+      return res.status(404).json({ success: false, error: 'Request not found.' })
+    }
+
+    if (action === 'cancel') {
+      if (!isViewersRow(req.user, swap.store, swap.from)) {
+        return res.status(403).json({ success: false, error: 'Only the person who asked can cancel it.' })
+      }
+      const result = await ShiftSwap.updateOne(
+        { _id: swap._id, status: { $in: SWAP_OPEN } },
+        { $set: { status: 'cancelled', decision: { by: personRef(req.user), at: new Date(), note: 'Cancelled' } } }
+      )
+      return result.modifiedCount
+        ? res.json({ success: true })
+        : res.status(409).json({ success: false, error: 'That request was already decided.' })
+    }
+
+    if (!isViewersRow(req.user, swap.store, swap.to)) {
+      return res.status(403).json({ success: false, error: 'This request is for someone else.' })
+    }
+    if (action === 'accept') {
+      const doc = await loadSwapContext(swap.store, swap.weekStart)
+      const problem = doc ? swapProblem(doc.approved.snapshot, swap) : 'The schedule for that week is no longer posted.'
+      if (problem) return res.status(400).json({ success: false, error: problem })
+    }
+
+    const updated = await ShiftSwap.findOneAndUpdate(
+      { _id: swap._id, status: 'awaiting-coworker' },
+      {
+        $set: {
+          status: action === 'accept' ? 'awaiting-manager' : 'declined',
+          coworkerAnswer: { by: personRef(req.user), at: new Date() }
+        }
+      },
+      { returnDocument: 'after' }
+    ).lean()
+    if (!updated) return res.status(409).json({ success: false, error: 'That request was already answered.' })
+
+    if (action === 'decline') notifySwap(updated, 'declined')
+    return res.json({ success: true })
+  } catch (err) {
+    console.error(`Shift swap ${action} error:`, err)
+    return res.status(500).json({ success: false, error: 'Your answer could not be saved.' })
+  }
+}
+
+app.post('/api/shift-swaps/:id/accept', ...approvedApi, (req, res) => answerSwap(req, res, 'accept'))
+app.post('/api/shift-swaps/:id/decline', ...approvedApi, (req, res) => answerSwap(req, res, 'decline'))
+app.post('/api/shift-swaps/:id/cancel', ...approvedApi, (req, res) => answerSwap(req, res, 'cancel'))
+
+// A manager (not one of the two people swapping) or an admin decides
+async function decideSwap(req, res, decision) {
+  const back = '/time-off-requests'
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return redirectWithMessage(res, back, { error: 'Swap request not found.' })
+    }
+    const swap = await ShiftSwap.findById(req.params.id).lean()
+    if (!swap || !SWAP_OPEN.includes(swap.status) || !canManageStore(req.user, swap.store)) {
+      return redirectWithMessage(res, back, { error: 'Swap request not found or already decided.' })
+    }
+    if (req.user.role !== 'admin' &&
+        (isViewersRow(req.user, swap.store, swap.from) || isViewersRow(req.user, swap.store, swap.to))) {
+      return redirectWithMessage(res, back, { error: 'Another manager or an admin has to decide a swap you are part of.' })
+    }
+
+    const note = cleanText(req.body.note, 500)
+    if (decision === 'denied' && !note) {
+      return redirectWithMessage(res, back, { error: 'Enter a reason to deny the swap.' })
+    }
+
+    const now = new Date()
+    const decided = { by: personRef(req.user), at: now, note }
+
+    if (decision === 'approved') {
+      const doc = await loadSwapContext(swap.store, swap.weekStart)
+      if (!doc) return redirectWithMessage(res, back, { error: 'That week no longer has an approved schedule.' })
+
+      const applied = applySwapToSnapshot(doc.approved.snapshot, swap)
+      if (applied.error) {
+        return redirectWithMessage(res, back, { error: `The swap can't be made: ${applied.error} Deny it, or fix the schedule first.` })
+      }
+
+      // Claim the request first, so two managers can't both apply it
+      const claimed = await ShiftSwap.findOneAndUpdate(
+        { _id: swap._id, status: { $in: SWAP_OPEN } },
+        { $set: { status: 'approved', decision: decided } },
+        { returnDocument: 'after' }
+      ).lean()
+      if (!claimed) return redirectWithMessage(res, back, { error: 'That swap was already decided.' })
+
+      const set = {
+        'approved.snapshot': applied.snapshot,
+        'approved.approvedAt': now,
+        'approved.approvedBy': personRef(req.user)
+      }
+      // A version waiting for approval gets the swap too, if it fits
+      if (doc.pending && doc.pending.snapshot) {
+        const pending = applySwapToSnapshot(doc.pending.snapshot, swap, { futureOnly: false })
+        if (pending.snapshot) set['pending.snapshot'] = pending.snapshot
+      }
+
+      const result = await PostedSchedule.updateOne(
+        { _id: doc._id, 'approved.approvedAt': doc.approved.approvedAt },
+        { $set: set }
+      )
+      if (!result.modifiedCount) {
+        // The schedule changed in the meantime: put the request back
+        await ShiftSwap.updateOne({ _id: swap._id }, { $set: { status: swap.status }, $unset: { decision: 1 } })
+        return redirectWithMessage(res, back, { error: 'The schedule changed while approving. Try again.' })
+      }
+
+      refreshWeekHours(swap.store, swap.weekStart)
+      console.log('Shift swap approved:', { store: swap.store, weekStart: swap.weekStart, id: String(swap._id), by: req.user.email })
+      notifySwap(claimed, 'approved')
+      return redirectWithMessage(res, back, { message: `Approved: ${describeSwap(swap)} The schedule is updated.` })
+    }
+
+    const denied = await ShiftSwap.findOneAndUpdate(
+      { _id: swap._id, status: { $in: SWAP_OPEN } },
+      { $set: { status: 'denied', decision: decided } },
+      { returnDocument: 'after' }
+    ).lean()
+    if (!denied) return redirectWithMessage(res, back, { error: 'That swap was already decided.' })
+    notifySwap(denied, 'denied')
+    return redirectWithMessage(res, back, { message: `Denied the swap between ${swap.from.name} and ${swap.to.name}.` })
+  } catch (err) {
+    console.error('Shift swap decision error:', err)
+    return redirectWithMessage(res, back, { error: 'The swap could not be decided.' })
+  }
+}
+
+app.post('/shift-swaps/:id/approve', ...approvedPage, requireRole('manager'), (req, res) => decideSwap(req, res, 'approved'))
+app.post('/shift-swaps/:id/deny', ...approvedPage, requireRole('manager'), (req, res) => decideSwap(req, res, 'denied'))
+
+// ------------------------
 // CALENDAR DOWNLOAD (.ics)
 // ------------------------
 //
@@ -5945,7 +6621,23 @@ for (const store of STORE_LIST) {
           ? await ScheduleReply.findOne({ store, weekStart: selected, personKey: myPerson.key }).lean()
           : null
 
+        // Shift swaps: the viewer's requests, ones waiting for them, and
+        // what they can offer (open weeks only)
+        const swapOptions = await swapOptionsFor(req.user, store, doc)
+        const weekSwaps = doc
+          ? (await ShiftSwap.find({ store, weekStart: selected }).sort({ createdAt: -1 }).lean())
+              .map(swap => swapView(swap, req.user))
+              .filter(swap => swap.mine || swap.forMe)
+          : []
+
         res.render('employee-schedule.ejs', {
+          swaps: doc
+            ? {
+                options: swapOptions,
+                mine: weekSwaps.filter(swap => swap.mine),
+                forMe: weekSwaps.filter(swap => swap.forMe && !swap.mine)
+              }
+            : null,
           confirm: myPerson
             ? { canReply: canStillReply(selected), reply: replyView(myReply, myPerson) }
             : null,
@@ -8666,15 +9358,20 @@ async function pendingTimeOffCount(user) {
   if (!isApproved(user) || !['admin', 'manager'].includes(user.role)) return 0
   const stores = reviewStoresFor(user)
 
-  const [timeOff, availability] = await Promise.all([
+  const [timeOff, availability, swaps] = await Promise.all([
     TimeOffRequest.countDocuments({ status: 'pending', 'links.store': { $in: stores } }),
     EmployeeAvailability.countDocuments({
       'pending.submittedAt': { $exists: true },
       'pending.links.store': { $in: stores }
+    }),
+    ShiftSwap.countDocuments({
+      status: 'awaiting-manager',
+      store: { $in: stores },
+      weekStart: { $gte: addDaysYmd(mondayOf(storeToday()), -7) }
     })
   ])
 
-  return timeOff + availability
+  return timeOff + availability + swaps
 }
 
 // ---------- the requester's own page ----------
@@ -8862,6 +9559,19 @@ app.get('/time-off-requests', ...approvedPage, requireRole('manager'), async (re
     })
     .join(', ')
 
+  const swapFrom = addDaysYmd(mondayOf(today), -7)
+  const [openSwaps, recentSwaps] = await Promise.all([
+    ShiftSwap.find({ status: { $in: SWAP_OPEN }, store: { $in: stores }, weekStart: { $gte: swapFrom } })
+      .sort({ createdAt: 1 }).limit(200).lean(),
+    ShiftSwap.find({ status: { $in: ['approved', 'denied'] }, store: { $in: stores }, weekStart: { $gte: swapFrom } })
+      .sort({ 'decision.at': -1 }).limit(30).lean()
+  ])
+  const swapCard = swap => {
+    const view = swapView(swap, req.user)
+    const partOfIt = req.user.role !== 'admin' && (view.mine || view.forMe)
+    return { ...view, canDecide: !partOfIt }
+  }
+
   const [pendingTimeOff, pendingAvailability, upcoming] = await Promise.all([
     TimeOffRequest.find({ status: 'pending', 'links.store': { $in: stores } })
       .sort({ startDate: 1 }).limit(200).lean(),
@@ -8875,6 +9585,8 @@ app.get('/time-off-requests', ...approvedPage, requireRole('manager'), async (re
 
   res.render('time-off-requests.ejs', {
     user: req.user,
+    openSwaps: openSwaps.map(swapCard),
+    recentSwaps: recentSwaps.map(swapCard),
     pendingTimeOff: pendingTimeOff.map(request => ({
       id: String(request._id),
       name: request.user && request.user.name,

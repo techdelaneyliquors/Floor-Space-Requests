@@ -1787,7 +1787,7 @@ td.budget-total .budget-limit {
 </button>
 
       <a class="secondary link-button time-off-link" href="/time-off-requests">
-        Time off requests<%= pendingTimeOffCount ? ` (${pendingTimeOffCount})` : '' %>
+        Time off &amp; swap requests<%= pendingTimeOffCount ? ` (${pendingTimeOffCount})` : '' %>
       </a>
 
       <a class="secondary link-button posted-link" href="/posted-schedules?store=<%= encodeURIComponent(storeName) %>">
@@ -10266,14 +10266,19 @@ async function postScheduleForApproval() {
     console.error('Refreshing posted weeks failed:', err)
   );
 
+  const swapsNote = result.swapsKept
+    ? `\n\n${result.swapsKept} approved shift swap${result.swapsKept === 1 ? ' was' : 's were'} applied to this version, ` +
+      'so the employees involved keep their swapped shifts.'
+    : '';
+
   alert(
-    result.status === 'approved'
+    (result.status === 'approved'
       ? 'Posted. Because you are an admin, it was approved right away and employees can see it now.'
       : result.emailWarning
         ? 'Submitted for approval, but the reviewer was not notified.\n\n' +
           result.emailWarning +
           '\n\nThe schedule is saved. Let the reviewer know it is waiting for approval.'
-        : 'Submitted for approval. Employees will see it once an admin approves it.'
+        : 'Submitted for approval. Employees will see it once an admin approves it.') + swapsNote
   );
 }
 

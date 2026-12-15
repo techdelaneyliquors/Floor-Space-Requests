@@ -278,13 +278,32 @@
     }
     .confirm-error { color: #991b1b; font-size: 14px; margin-top: 8px; }
 
+    /* Shift swaps */
+    .swap-item { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; font-size: 14px; }
+    .swap-item.swap-ask { border-color: #f59e0b; background: #fffbeb; }
+    .swap-item .confirm-actions { margin-top: 8px; }
+    .swap-note { color: #4b5563; margin-top: 4px; }
+    .swap-status { margin-top: 4px; color: #4b5563; font-size: 13px; }
+    .swap-status.swap-approved { color: #166534; font-weight: 600; }
+    .swap-status.swap-denied, .swap-status.swap-declined { color: #991b1b; }
+    .linkbtn { background: none; border: 0; padding: 0; color: #1d4ed8; text-decoration: underline; cursor: pointer; font: inherit; }
+    .swap-form { display: grid; gap: 10px; max-width: 560px; margin-top: 10px; font-size: 14px; }
+    .swap-form[hidden] { display: none; }
+    .swap-form label { display: grid; gap: 4px; font-weight: 600; }
+    .swap-form fieldset { border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px 12px; margin: 0; }
+    .swap-form legend { font-weight: 600; padding: 0 4px; }
+    .swap-form fieldset label { display: flex; gap: 6px; align-items: center; font-weight: 400; }
+    .swap-form select, .swap-form textarea { padding: 7px 10px; border: 1px solid #ccc; border-radius: 8px; font: inherit; font-weight: 400; }
+    .swap-form textarea { min-height: 60px; }
+    .swap-help { margin: 0; color: #6b7280; font-size: 13px; }
+
     @page {
       size: landscape;
       margin: 0.35in;
     }
 
     @media print {
-      .actions, .week-picker, .confirm-card { display: none; }
+      .actions, .week-picker, .confirm-card, .swap-card { display: none; }
       body { background: white; padding: 0; }
       .page { max-width: none; }
       h1 { font-size: 16pt; }
@@ -403,6 +422,81 @@
         <div class="confirm-error" id="confirmError" hidden></div>
       <% } %>
     </div>
+  <% } %>
+
+  <%# Shift swaps: requests waiting for the viewer, their own requests, and
+      the form to ask for one %>
+  <% if (swaps && (swaps.forMe.length || swaps.mine.length || (swaps.options && swaps.options.myShifts.length))) { %>
+    <% const statusText = swap => ({
+      'awaiting-coworker': `Waiting for ${swap.to.name} to accept`,
+      'awaiting-manager': 'Accepted, waiting for a manager to approve',
+      approved: `Approved${swap.decisionBy ? ` by ${swap.decisionBy}` : ''}`,
+      denied: `Denied${swap.decisionBy ? ` by ${swap.decisionBy}` : ''}${swap.decisionNote ? `: ${swap.decisionNote}` : ''}`,
+      declined: `${swap.to.name} declined`,
+      cancelled: 'Cancelled',
+      failed: 'Could not be made'
+    })[swap.status] %>
+    <div class="card swap-card" id="swapCard"
+         data-store="<%= store %>" data-week="<%= selectedWeek.weekStart %>">
+      <h2>Shift swaps</h2>
+
+      <% swaps.forMe.forEach(swap => { %>
+        <div class="swap-item <%= swap.status === 'awaiting-coworker' ? 'swap-ask' : '' %>">
+          <div><strong><%= swap.from.name %> asked you:</strong> <%= swap.description %></div>
+          <% if (swap.note) { %><div class="swap-note">“<%= swap.note %>”</div><% } %>
+          <% if (swap.status === 'awaiting-coworker') { %>
+            <div class="confirm-actions">
+              <button type="button" class="btn btn-yes" data-swap="<%= swap.id %>" data-swap-action="accept">Accept</button>
+              <button type="button" class="btn btn-no" data-swap="<%= swap.id %>" data-swap-action="decline">Decline</button>
+            </div>
+          <% } else { %>
+            <div class="swap-status swap-<%= swap.status %>"><%= statusText(swap) %></div>
+          <% } %>
+        </div>
+      <% }) %>
+
+      <% swaps.mine.forEach(swap => { %>
+        <div class="swap-item">
+          <div><strong>Your request:</strong> <%= swap.description %></div>
+          <div class="swap-status swap-<%= swap.status %>"><%= statusText(swap) %>
+            <% if (swap.status === 'awaiting-coworker' || swap.status === 'awaiting-manager') { %>
+              · <button type="button" class="linkbtn" data-swap="<%= swap.id %>" data-swap-action="cancel">Cancel request</button>
+            <% } %>
+          </div>
+        </div>
+      <% }) %>
+
+      <% if (swaps.options && swaps.options.myShifts.length) { %>
+        <button type="button" class="btn btn-print" id="swapOpen">Swap or give away a shift</button>
+        <form class="swap-form" id="swapForm" hidden>
+          <label>Your shift
+            <select id="swapMine"></select>
+          </label>
+          <fieldset>
+            <legend>What do you want to do?</legend>
+            <label><input type="radio" name="swapType" value="giveaway" checked> Give it to a coworker who isn't working then</label>
+            <label><input type="radio" name="swapType" value="trade"> Trade it for one of a coworker's shifts</label>
+          </fieldset>
+          <label>Coworker
+            <select id="swapCoworker"></select>
+          </label>
+          <label id="swapTheirsWrap" hidden>Their shift you'll work instead
+            <select id="swapTheirs"></select>
+          </label>
+          <label>Note (optional)
+            <textarea id="swapNote" maxlength="500" placeholder="For example: I have a family event Saturday."></textarea>
+          </label>
+          <p class="swap-help">Your coworker accepts it on their schedule page, then a manager approves it.
+            Your schedule doesn't change until it's approved.</p>
+          <div class="confirm-actions">
+            <button type="submit" class="btn btn-yes">Send request</button>
+            <button type="button" class="btn btn-print" id="swapClose">Cancel</button>
+          </div>
+        </form>
+      <% } %>
+      <div class="confirm-error" id="swapError" hidden></div>
+    </div>
+    <script id="swapData" type="application/json"><%- safeJson(swaps.options || { myShifts: [], coworkers: [] }) %></script>
   <% } %>
 
   <%# The viewer's shift and daily responsibilities, day by day (stores
@@ -524,6 +618,129 @@
         card.querySelectorAll('button').forEach(item => { item.disabled = false; });
       }
     });
+  });
+})();
+
+// Shift swaps
+(() => {
+  const card = document.getElementById('swapCard');
+  if (!card) return;
+  const data = JSON.parse(document.getElementById('swapData').textContent);
+  const errorBox = document.getElementById('swapError');
+  const showError = message => { errorBox.textContent = message; errorBox.hidden = false; };
+
+  const post = async (url, body) => {
+    const response = await fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body || {})
+    });
+    const result = await response.json().catch(() => ({}));
+    if (response.status === 401) throw new Error('You have been signed out. Log in again and try once more.');
+    if (!response.ok || !result.success) throw new Error(result.error || 'That could not be saved.');
+    return result;
+  };
+
+  // Accept, decline, cancel
+  card.querySelectorAll('[data-swap-action]').forEach(button => {
+    button.addEventListener('click', async () => {
+      const action = button.dataset.swapAction;
+      if (action === 'decline' && !confirm('Decline this swap request?')) return;
+      if (action === 'cancel' && !confirm('Cancel your swap request?')) return;
+      errorBox.hidden = true;
+      button.disabled = true;
+      try {
+        await post(`/api/shift-swaps/${encodeURIComponent(button.dataset.swap)}/${action}`);
+        location.reload();
+      } catch (err) {
+        showError(err.message);
+        button.disabled = false;
+      }
+    });
+  });
+
+  const form = document.getElementById('swapForm');
+  if (!form) return;
+  const mineSel = document.getElementById('swapMine');
+  const coworkerSel = document.getElementById('swapCoworker');
+  const theirsSel = document.getElementById('swapTheirs');
+  const theirsWrap = document.getElementById('swapTheirsWrap');
+  const option = (value, text) => { const el = document.createElement('option'); el.value = value; el.textContent = text; return el; };
+
+  data.myShifts.forEach((shift, index) => mineSel.append(option(String(index), `${shift.label}: ${shift.shift}`)));
+
+  // Managers' shifts go only to managers; anyone else's can go to anyone
+  const allowed = (fromType, toType) => fromType === 'manager' ? toType === 'manager' : true;
+  const swapType = () => form.querySelector('input[name="swapType"]:checked').value;
+  const mine = () => data.myShifts[Number(mineSel.value)];
+  const theirShifts = coworker => coworker.shifts.filter(shift =>
+    allowed(mine().roleType, shift.roleType) && allowed(shift.roleType, mine().roleType));
+
+  function fillCoworkers() {
+    const keep = coworkerSel.value;
+    const trade = swapType() === 'trade';
+    const list = data.coworkers.filter(coworker => trade
+      ? theirShifts(coworker).length
+      : allowed(mine().roleType, coworker.roleType));
+    coworkerSel.replaceChildren(option('', list.length ? 'Choose a coworker' : 'No one can take this shift'),
+      ...list.map(coworker => option(coworker.key, coworker.name)));
+    if (list.some(coworker => coworker.key === keep)) coworkerSel.value = keep;
+    fillTheirs();
+  }
+
+  function fillTheirs() {
+    const trade = swapType() === 'trade';
+    theirsWrap.hidden = !trade;
+    const coworker = data.coworkers.find(item => item.key === coworkerSel.value);
+    const shifts = trade && coworker ? theirShifts(coworker) : [];
+    theirsSel.replaceChildren(...shifts.map((shift, index) => option(String(index), `${shift.label}: ${shift.shift}`)));
+  }
+
+  mineSel.addEventListener('change', fillCoworkers);
+  form.querySelectorAll('input[name="swapType"]').forEach(radio => radio.addEventListener('change', fillCoworkers));
+  coworkerSel.addEventListener('change', fillTheirs);
+
+  document.getElementById('swapOpen').addEventListener('click', () => {
+    form.hidden = false;
+    document.getElementById('swapOpen').hidden = true;
+    fillCoworkers();
+    mineSel.focus();
+  });
+  document.getElementById('swapClose').addEventListener('click', () => {
+    form.hidden = true;
+    document.getElementById('swapOpen').hidden = false;
+    errorBox.hidden = true;
+  });
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    errorBox.hidden = true;
+    const type = swapType();
+    const coworker = data.coworkers.find(item => item.key === coworkerSel.value);
+    if (!coworker) return showError('Choose a coworker.');
+    const theirs = type === 'trade' ? theirShifts(coworker)[Number(theirsSel.value)] : null;
+    if (type === 'trade' && !theirs) return showError(`Choose one of ${coworker.name}'s shifts.`);
+
+    const submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    try {
+      await post('/api/shift-swaps', {
+        store: card.dataset.store,
+        weekStart: card.dataset.week,
+        type,
+        day: mine().day,
+        shift: mine().shift,
+        coworkerKey: coworker.key,
+        coworkerDay: theirs ? theirs.day : '',
+        coworkerShift: theirs ? theirs.shift : '',
+        note: document.getElementById('swapNote').value.trim()
+      });
+      location.reload();
+    } catch (err) {
+      showError(err.message);
+      submit.disabled = false;
+    }
   });
 })();
 </script>
