@@ -30,6 +30,11 @@
     td { padding: 6px 0; border-bottom: 1px solid #f3f4f6; }
     td:first-child { font-weight: 600; padding-right: 16px; white-space: nowrap; }
     td.off { color: #9ca3af; }
+    tr.has-tasks td, tr.tasks-row td { border-bottom: none; }
+    tr.tasks-row td { padding-top: 0; font-weight: 400; }
+    ul.tasks { margin: 0 0 6px; padding-left: 18px; font-size: 14px; color: #374151; }
+    ul.tasks li { margin: 2px 0; }
+    .task-note { margin: -6px 0 16px; }
     .status { border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; font-size: 14px; }
     .status.yes { background: #dcfce7; color: #166534; }
     .status.no { background: #fee2e2; color: #991b1b; }
@@ -64,12 +69,23 @@
 
     <table>
       <% days.forEach(day => { %>
-        <tr>
+        <tr class="<%= day.tasks && day.tasks.length ? 'has-tasks' : '' %>">
           <td><%= day.label %></td>
           <td class="<%= day.shifts.length ? '' : 'off' %>"><%= day.shifts.length ? day.shifts.join(', ') : 'Off' %></td>
         </tr>
+        <% if (day.tasks && day.tasks.length) { %>
+          <tr class="tasks-row">
+            <td></td>
+            <td><ul class="tasks"><% day.tasks.forEach(task => { %><li><%= task %></li><% }) %></ul></td>
+          </tr>
+        <% } %>
       <% }) %>
     </table>
+    <% if (tasksBuilt === false) { %>
+      <p class="small task-note">Your daily tasks for this week aren't set yet. They will be on your schedule page once they are.</p>
+    <% } else if (tasksBuilt === true) { %>
+      <p class="small task-note"><%= days.some(day => day.tasks.length) ? 'Your daily tasks are also on your schedule page and may change during the week.' : 'You have no daily tasks assigned this week.' %></p>
+    <% } %>
 
     <% if (error) { %>
       <div class="status error"><%= error %></div>

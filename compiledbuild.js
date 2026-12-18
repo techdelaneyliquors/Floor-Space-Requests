@@ -388,7 +388,7 @@ mongoose.connect(process.env.MONGO_URI)
     sendWeeklyBackupIfDue().catch(err => console.error('[backup] check failed:', err))
     // ...and the Monday previous week review email
     sendPreviousWeekPdfsIfDue().catch(err => console.error('[previous-week-pdf] check failed:', err))
-    // ...and the Wednesday schedule emails
+    // ...and the Friday schedule emails
     sendScheduleEmailsIfDue().catch(err => console.error('[schedule-emails] check failed:', err))
     // ...and the 7 PM "not sent to Paychex" email
     sendPaychexReminderIfDue().catch(err => console.error('[paychex-reminder] check failed:', err))
@@ -5049,7 +5049,7 @@ const canStillReply = weekStart => addDaysYmd(weekStart, 6) >= storeToday()
 
 const approvedScheduleDoc = (store, weekStart) =>
   PostedSchedule.findOne({ store, weekStart, 'approved.approvedAt': { $exists: true } })
-    .select('store weekStart approved.snapshot.groups')
+    .select('store weekStart approved.snapshot.groups approved.approvedAt')
     .lean()
 
 // A reply as the pages show it; changed: given before the shifts changed
@@ -5161,7 +5161,10 @@ async function scheduleReplyContext(token) {
     personKey: claim.key
   }).lean()
 
-  return { claim, person, scheduleLink, reply: replyView(reply, person) }
+  const tasks = scheduleEmails.tasksForPerson(
+    await loadWeekTasks(claim.store, claim.weekStart, doc.approved.approvedAt), person)
+
+  return { claim, person, scheduleLink, tasks, reply: replyView(reply, person) }
 }
 
 function renderScheduleReplyPage(res, context, { status = 200, preselect = '', saved = false, error = '', reason = '', autoYes = false } = {}) {
@@ -5173,7 +5176,14 @@ function renderScheduleReplyPage(res, context, { status = 200, preselect = '', s
     store: claim ? claim.store : '',
     range: claim ? weekRangeText(claim.weekStart) : '',
     name: person ? person.name : '',
-    days: person ? scheduleEmails.weekDays(claim.weekStart, person.days) : [],
+    days: person
+      ? scheduleEmails.weekDays(claim.weekStart, person.days).map(day => ({
+          ...day,
+          tasks: (context.tasks && context.tasks.built && context.tasks.byDate[day.date] || []).map(scheduleEmails.taskLine)
+        }))
+      : [],
+    // null: no task board for this store; false: not set yet; true: shown under each day
+    tasksBuilt: context.tasks ? context.tasks.built : null,
     reply: context.reply || null,
     canReply: Boolean(claim && canStillReply(claim.weekStart)),
     scheduleLink: context.scheduleLink || '/',
@@ -6252,6 +6262,23 @@ async function myResponsibilities(user, store, weekStart) {
       .map((item, index) => ({ ...item, index }))
       .sort((a, b) => sectionRank(a.section) - sectionRank(b.section) || a.index - b.index)
   ]))
+}
+
+// A week's tasks for the schedule email and the reply page: null when the
+// store has no task board, else { built, records }. "Built" means the board
+// has sent tasks for the schedule as approved now (sent at or after the last
+// approval); a week with records but no board send (the old upload) counts too.
+async function loadWeekTasks(store, weekStart, approvedAt) {
+  if (!DAILY_RESPONSIBILITY_STORES.includes(store)) return null
+  const [records, board] = await Promise.all([
+    DailyResponsibility.find({ store, weekStart }).lean(),
+    TaskBoard.findOne({ store }).select(`published.${weekStart}`).lean()
+  ])
+  const sent = board && board.published && board.published[weekStart]
+  const built = sent && sent.at
+    ? !approvedAt || new Date(sent.at) >= new Date(approvedAt)
+    : records.length > 0
+  return { built, records: built ? records : [] }
 }
 
 // ------------------------
@@ -10671,9 +10698,9 @@ function startWeeklyBackupJob() {
   cron.schedule('21 * * * *', () => sendPreviousWeekPdfsIfDue().catch(err =>
     console.error('[previous-week-pdf] check failed:', err)), { timezone: 'America/New_York' })
 
-  // Wednesday 11:00 AM: next week's schedule emails. The hourly check sends
+  // Friday 11:00 AM: next week's schedule emails. The hourly check sends
   // them later if the server was asleep, and sends stores approved later
-  cron.schedule('0 11 * * 3', () => sendScheduleEmailsIfDue().catch(err =>
+  cron.schedule('0 11 * * 5', () => sendScheduleEmailsIfDue().catch(err =>
     console.error('[schedule-emails] send failed:', err)), { timezone: 'America/New_York' })
   cron.schedule('27 * * * *', () => sendScheduleEmailsIfDue().catch(err =>
     console.error('[schedule-emails] check failed:', err)), { timezone: 'America/New_York' })
@@ -10825,7 +10852,7 @@ async function sendPreviousWeekPdfsIfDue() {
 // WEDNESDAY SCHEDULE EMAILS (one email to tech@, split by Power Automate)
 // ------------------------
 //
-// Wednesday 11:00 AM (store time): one email to SCHEDULE_EMAILS_TO (comma-
+// Friday 11:00 AM (store time): one email to SCHEDULE_EMAILS_TO (comma-
 // separated; default tech@delaneyliquors.com) with next week's approved
 // schedule for every person who has shifts and an account email, each as a
 // finished email (subject, text, HTML, "Yes" link and schedule link). The
@@ -10835,13 +10862,13 @@ async function sendPreviousWeekPdfsIfDue() {
 // tell these apart from anything else; nothing is sent without that key.
 //
 // Render's free tier sleeps, so it's also checked at startup and hourly:
-// the first check on or after Wednesday 11:00 sends every store whose next
+// the first check on or after Friday 11:00 sends every store whose next
 // week is approved, and lists the rest. A store approved later in the week
 // (through Sunday) goes out in its own email at the next hourly check. Each
 // store goes out once per week; a change approved after that isn't re-sent.
 // Set SCHEDULE_EMAILS_TO to an empty value to turn it off.
 
-const SCHEDULE_EMAILS_SEND_DAY = 2 // days after Monday: Wednesday
+const SCHEDULE_EMAILS_SEND_DAY = 4 // days after Monday: Friday
 const SCHEDULE_EMAILS_SEND_MINUTES = 11 * 60
 
 const scheduleEmailRecipients = () =>
@@ -10863,7 +10890,7 @@ async function sendScheduleEmails(weekStart, { stores = STORE_LIST, listMissing 
     weekStart,
     'approved.approvedAt': { $exists: true }
   })
-    .select('store weekStart approved.snapshot.groups pending.submittedAt')
+    .select('store weekStart approved.snapshot.groups approved.approvedAt pending.submittedAt')
     .lean()
   const byStore = new Map(docs.map(doc => [doc.store, doc]))
 
@@ -10879,12 +10906,16 @@ async function sendScheduleEmails(weekStart, { stores = STORE_LIST, listMissing 
     .lean()
 
   const baseUrl = getAppBaseUrl()
+  const included = STORE_LIST.filter(store => byStore.has(store))
+  const tasksByStore = new Map(await Promise.all(included.map(async store =>
+    [store, await loadWeekTasks(store, weekStart, byStore.get(store).approved.approvedAt)])))
   const built = scheduleEmails.buildScheduleEmail({
     weekStart,
-    stores: STORE_LIST.filter(store => byStore.has(store)).map(store => ({
+    stores: included.map(store => ({
       store,
       snapshot: byStore.get(store).approved.snapshot,
-      scheduleLink: `${baseUrl}${STORE_PAGES[store].employeePath}?week=${weekStart}`
+      scheduleLink: `${baseUrl}${STORE_PAGES[store].employeePath}?week=${weekStart}`,
+      tasks: tasksByStore.get(store)
     })),
     notPosted,
     users,
@@ -11150,7 +11181,7 @@ app.get('/admin/paychex-reminder', ...adminPage, async (req, res) => {
 })
 
 // Admins: send the email now (a test or a resend), without affecting the
-// Wednesday send. ?week=YYYY-MM-DD (a Monday; default next week)
+// Friday send. ?week=YYYY-MM-DD (a Monday; default next week)
 app.get('/admin/send-schedule-emails', ...adminPage, async (req, res) => {
   try {
     const requested = String(req.query.week || '')

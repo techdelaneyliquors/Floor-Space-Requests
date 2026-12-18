@@ -96,6 +96,7 @@ tr.sec .when { color: var(--muted); font-size: 12px; margin-left: 10px; }
 td.task { width: 34%; }
 .tname { font-weight: 600; }
 .tnote { color: var(--muted); font-size: 12px; margin-top: 2px; max-width: 60ch; }
+.tnote ol.agenda { margin: 2px 0 0; padding-left: 20px; }
 .badge { display: inline-block; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; padding: 1px 6px; border-radius: 4px; margin-left: 6px; vertical-align: 1px; border: 1px solid var(--line); color: var(--muted); }
 .badge.multi { color: var(--info); border-color: currentColor; }
 .badge.allday { color: var(--accent); border-color: currentColor; }
@@ -286,7 +287,7 @@ const TASKS = [
   { id: 'drawers', s: 'open', name: 'Open the cash drawers', note: 'Follow the store steps in How-to.', t: ['open', -15], howto: 'drawers' },
   { id: 'bags', s: 'close', name: 'Load bags under the registers' },
 
-  { id: 'nips', s: 'thru', when: 'As needed', asNeeded: true, name: 'Load nips, pints and the nip cooler' },
+  { id: 'nips', s: 'thru', by: '19:00', name: 'Load nips, pints and the nip cooler', note: 'Do it in the hour before 7:00 PM, or the last hour before close when the store closes earlier (5:00–6:00 PM on Sunday).' },
   { id: 'soda', s: 'thru', when: 'As needed', asNeeded: true, name: 'Stock the soda and energy drink fridges' },
   { id: 'winecool', s: 'thru', when: 'As needed', asNeeded: true, name: 'Load the wine cooler' },
   { id: 'beercool', s: 'thru', when: 'As needed', asNeeded: true, name: 'Stock the beer cooler and pull it forward' },
@@ -296,7 +297,8 @@ const TASKS = [
   { id: 'sixpk', s: 'thru', days: ['mon', 'thu'], name: 'Make 6-pack beers' },
   { id: 'doors', s: 'thru', name: 'Clean the cooler doors and front doors' },
 
-  { id: 'meet', s: 'thru', name: 'Shift meeting', note: 'Everyone working at meeting time attends, in groups no larger than 4, one group at a time so the floor stays covered.', freq: 'multi', meeting: true },
+  { id: 'meet', s: 'thru', name: 'Shift meeting', note: 'Everyone working at meeting time attends, in groups no larger than 4, one group at a time so the floor stays covered.', freq: 'multi', meeting: true,
+    agenda: ['Personnel on staff', 'Operations: who is responsible for which area of labels, holes in the shelves, what the displays are, spot mopping, what is on the push list, and any tastings', 'Compliments to staff, or issues with staff', 'Listen to staff for feedback'] },
   { id: 'trash', s: 'thru', name: 'Check the bathroom wastebasket', note: 'Empty it before it overflows.', freq: 'multi', slots: [{ id: 'b', label: 'Afternoon', t: ['mid', 0] }, { id: 'z', label: 'Closing', s: 'close' }] },
   { id: 'facing', s: 'thru', name: 'Dust and pull bottles forward', note: 'Dust the shelves and bottles as you go. Stand-ups pulled forward, laydowns brought to the top. Check each cap matches the bottle.', freq: 'allday' },
   { id: 'holes', s: 'thru', managers: true, holes: true, freq: 'multi', name: 'Walk the store and check for holes on the shelves', note: 'Manager in charge, three times a day during their shift. Note anything missing and get it pulled from the back or put on the order.' },
@@ -337,7 +339,9 @@ function closeWindow(dow) { const c = toMin(hoursOn(dow)[1]); return rangeLabel(
 const RANGE = 30;
 function isRanged(r) { return r.min != null && ((r.slot && r.slot.s) || r.t.s) === 'thru'; }
 // Shift meetings never start before 9:00 AM; an early one runs 9:00–10:00 instead.
+// A task with a "by" time is done in the hour starting at its min.
 function rangeOf(r) {
+  if (r.t.by) return [r.min, r.min + 60];
   let a = r.min - RANGE, b = r.min + RANGE;
   if (r.t.meeting && a < 540) { a = 540; b = Math.max(b, 600); }
   return [a, b];
@@ -493,7 +497,7 @@ function weekPayload(ws) {
           section: SECTION_NAME[(r.slot && r.slot.s) || r.t.s] || '',
           task: r.t.name + (r.slot ? ' — ' + r.slot.label : ''),
           time: timeLabel(r, dow),
-          note: r.t.note || '',
+          note: [r.slot && r.slot.note, r.t.note, r.t.agenda && ('Go over: ' + r.t.agenda.map((a, i) => (i + 1) + ') ' + a + '.').join(' '))].filter(Boolean).join(' '),
           role: lead === name ? 'Lead' : ''
         });
       }
@@ -556,8 +560,12 @@ function anchorMin(anchor, off, dow) {
 }
 function weeklyDays(t) { return (S.weekly[t.id] && Array.isArray(S.weekly[t.id].days)) ? S.weekly[t.id].days : t.days; }
 function monthlySpec(t) { return S.monthly[t.id] && S.monthly[t.id].dow ? S.monthly[t.id] : t.nth; }
-// Two meeting rounds a day.
-const MEET_ROUNDS = [{ id: 'am', label: 'First', s: 'thru', t: ['open', 15] }, { id: 'pm', label: 'Second', s: 'thru', t: ['close', -180] }];
+// Three meeting rounds a day: the third, at 6:00 PM, covers closing and isn't held on Sundays.
+const MEET_ROUNDS = [
+  { id: 'am', label: 'First', s: 'thru', t: ['open', 15] },
+  { id: 'pm', label: 'Second', s: 'thru', t: ['close', -180] },
+  { id: 'ev', label: 'Closing', s: 'thru', at: '18:00', skip: ['sun'], note: 'Closing shift meeting: go over the closing responsibilities and who handles each one tonight.' }
+];
 // Weekday meetings at 9:00 AM and 3:00 PM, except Monday's first at noon when John is in; weekends follow store hours.
 const DAY_MEET = { mon: { am: '12:00', pm: '15:00' }, tue: { am: '09:00', pm: '15:00' }, wed: { am: '09:00', pm: '15:00' }, thu: { am: '09:00', pm: '15:00' }, fri: { am: '09:00', pm: '15:00' } };
 // Who runs the shift meetings: John, except Thursday and Sunday when Jason (Philip Sabatine) is in charge.
@@ -581,11 +589,16 @@ function meetLeadFor(dateStr) {
 }
 function meetStart(round, dow) {
   if (S.meetTimes[round.id]) return toMin(S.meetTimes[round.id]);
+  if (round.at) return toMin(round.at);
   if (DAY_MEET[dow]) return toMin(DAY_MEET[dow][round.id]);
   return anchorMin(round.t[0], round.t[1], dow);
 }
+// A round is left out on its skipped days, and when it would start at or after closing.
 function meetSlots(dow) {
-  return MEET_ROUNDS.map((rd) => ({ id: rd.id, label: rd.label + ' of the day', s: rd.s, min: meetStart(rd, dow) }));
+  const close = hoursOn(dow) ? toMin(hoursOn(dow)[1]) : null;
+  return MEET_ROUNDS.filter((rd) => !(rd.skip || []).includes(dow))
+    .map((rd) => ({ id: rd.id, label: rd.at ? rd.label + ' meeting' : rd.label + ' of the day', s: rd.s, note: rd.note || '', min: meetStart(rd, dow) }))
+    .filter((sl) => !(sl.id === 'ev' && close != null && sl.min >= close));
 }
 function allTasks() {
   const extra = Object.entries(S.extra || {}).filter(([, x]) => x && x.name).map(([id, x]) => ({ id, s: SECTIONS.some((s) => s.id === x.s) ? x.s : 'thru', name: x.name, note: x.note || '', time: x.time || '', custom: true }));
@@ -612,6 +625,7 @@ function rowsFor(dateStr) {
     if (t.meeting) for (const sl of meetSlots(dow)) rows.push({ id: t.id + '_' + sl.id, t, slot: sl, min: sl.min });
     else if (t.holes) for (const sl of holeSlots(dateStr)) rows.push({ id: t.id + '_' + sl.id, t, slot: sl, min: sl.min });
     else if (t.freq === 'multi') for (const sl of t.slots) rows.push({ id: t.id + '_' + sl.id, t, slot: sl, min: sl.t ? anchorMin(sl.t[0], sl.t[1], dow) : null });
+    else if (t.by) rows.push({ id: t.id, t, min: Math.min(toMin(t.by), toMin(hoursOn(dow)[1])) - 60 }); // the hour ending at t.by, or at close if earlier
     else rows.push({ id: t.id, t, min: t.custom ? (t.time ? toMin(t.time) : null) : (t.t ? anchorMin(t.t[0], t.t[1], dow) : null) });
   }
   return rows;
@@ -856,7 +870,7 @@ function viewDay(dateStr) {
       const people = peopleFor(r, dateStr);
       const late = isToday && !x.done && r.min != null && nowMin() > (isRanged(r) ? rangeOf(r)[1] : r.min + 30);
       const t = r.t;
-      const badge = t.freq === 'multi' ? h('span', { class: 'badge multi' }, t.meeting ? '2 a day' : ((t.slots ? t.slots.length : 3) + '× a day'))
+      const badge = t.freq === 'multi' ? h('span', { class: 'badge multi' }, t.meeting ? meetSlots(dow).length + ' a day' :((t.slots ? t.slots.length : 3) + '× a day'))
         : t.asNeeded ? h('span', { class: 'badge allday' }, 'As needed')
         : t.freq === 'allday' ? h('span', { class: 'badge allday' }, 'All day')
         : t.freq === 'weekly' ? h('span', { class: 'badge weekly' }, 'Weekly')
@@ -864,7 +878,9 @@ function viewDay(dateStr) {
         : h('span', { class: 'badge' }, 'Once');
       const nameCell = h('td', { class: 'task' },
         h('div', { class: 'tname' }, t.name + (r.slot ? ' — ' + r.slot.label : ''), badge, late ? h('span', { class: 'late-pill' }, 'Late') : null),
-        t.note ? h('div', { class: 'tnote' }, t.note) : null);
+        r.slot && r.slot.note ? h('div', { class: 'tnote' }, h('b', {}, r.slot.note)) : null,
+        t.note ? h('div', { class: 'tnote' }, t.note) : null,
+        t.agenda ? h('div', { class: 'tnote' }, 'Go over:', h('ol', { class: 'agenda' }, t.agenda.map((a) => h('li', {}, a)))) : null);
       const cb = h('input', { type: 'checkbox', class: 'chkbox', 'aria-label': 'Done: ' + t.name + (r.slot ? ' ' + r.slot.label : ''), disabled: !canWrite });
       cb.checked = !!x.done;
       cb.addEventListener('change', () => setDay(dateStr, r.id, { done: cb.checked, doneAt: cb.checked ? toHHMM(nowMin()) : null }));
@@ -1109,7 +1125,7 @@ function viewTeam() {
   right.append(leads);
 
   const meet = h('section', { class: 'panel', 'aria-labelledby': 'meet-h' }, h('h2', { id: 'meet-h' }, 'Shift meeting times'),
-    h('p', { class: 'muted' }, 'Two meetings a day. Everyone on shift attends, in groups no larger than 4 so the floor stays covered. Leave blank for the defaults: weekdays at 9:00 AM and 3:00 PM (Monday’s first meeting at noon); Saturday and Sunday 15 minutes after opening and 3 hours before close. A time set here applies every day.'));
+    h('p', { class: 'muted' }, 'Three meetings a day, two on Sunday. Everyone on shift attends, in groups no larger than 4 so the floor stays covered. Leave blank for the defaults: weekdays at 9:00 AM and 3:00 PM (Monday’s first meeting at noon); Saturday and Sunday 15 minutes after opening and 3 hours before close; the closing meeting at 6:00 PM Monday–Saturday, covering closing responsibilities. A time set here applies every day it’s held.'));
   for (const rd of MEET_ROUNDS) {
     const inp = h('input', { class: 'inp', type: 'time', id: 'meet-' + rd.id, disabled: !canWrite });
     inp.value = S.meetTimes[rd.id] || '';
