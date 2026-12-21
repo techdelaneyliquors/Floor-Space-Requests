@@ -563,6 +563,12 @@ const currentMonth = () => storeToday().slice(0, 7)
 // JWT HELPERS
 // ------------------------
 
+// A login lasts 14 days from the last time it was used: each signed-in
+// request renews it (at most once an hour), so someone using the app is
+// never signed out partway through. Unused for 14 days, it expires.
+const LOGIN_DAYS = 14
+const LOGIN_RENEW_AFTER_SECONDS = 60 * 60
+
 function signToken(user) {
   return jwt.sign(
     {
@@ -576,9 +582,30 @@ function signToken(user) {
     },
     process.env.JWT_SECRET,
     {
-      expiresIn: process.env.JWT_EXPIRES_IN || '7d'
+      expiresIn: `${LOGIN_DAYS}d`
     }
   )
+}
+
+// The browser login cookie, lasting as long as the token in it
+function setLoginCookie(req, res, token) {
+  res.cookie('token', token, {
+    httpOnly: true,
+    // HTTPS-only on the live site even if NODE_ENV isn't set there
+    secure: process.env.NODE_ENV === 'production' || req.secure,
+    sameSite: 'lax',
+    maxAge: LOGIN_DAYS * 24 * 60 * 60 * 1000
+  })
+}
+
+// After a signed-in request: a cookie login more than an hour old gets a
+// fresh 14 days. (A Bearer token is left alone; its client stores it.)
+function renewLogin(req, res, token, user) {
+  if (!req.cookies || req.cookies.token !== token) return
+  const payload = jwt.decode(token)
+  const issuedAt = payload && payload.iat
+  if (issuedAt && Date.now() / 1000 - issuedAt < LOGIN_RENEW_AFTER_SECONDS) return
+  setLoginCookie(req, res, signToken(user))
 }
 
 function getTokenFromRequest(req) {
@@ -641,6 +668,7 @@ async function requireAuth(req, res, next) {
     }
 
     req.user = user
+    renewLogin(req, res, token, user)
     next()
   } catch (err) {
     res.clearCookie('token')
@@ -663,6 +691,7 @@ async function requireAuthApi(req, res, next) {
     }
 
     req.user = user
+    renewLogin(req, res, token, user)
     next()
   } catch (err) {
     return res.status(401).json({ error: 'Unauthorized' })
@@ -2013,15 +2042,7 @@ app.post('/login', requireGuest, async (req, res) => {
       return res.status(error.status).render('login.ejs', { error: error.message, next: nextPath })
     }
 
-    const token = signToken(user)
-
-    res.cookie('token', token, {
-      httpOnly: true,
-      // HTTPS-only on the live site even if NODE_ENV isn't set there
-      secure: process.env.NODE_ENV === 'production' || req.secure,
-      sameSite: 'lax',
-      maxAge: 7 * 24 * 60 * 60 * 1000
-    })
+    setLoginCookie(req, res, signToken(user))
 
     // Back to the schedule page they were sent to (schedule emails), once
     // their account is fully set up
